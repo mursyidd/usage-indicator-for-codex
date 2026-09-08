@@ -10,6 +10,7 @@ using System.Net;
 using System.Net.Http;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -557,6 +558,43 @@ static void RendersCreditExpiryWithFullFallback()
     }
 }
 
+static void RunStaWpfTest(Action<StaWpfTestScope> test)
+{
+    Exception? failure = null;
+    var thread = new Thread(() =>
+    {
+        var scope = new StaWpfTestScope();
+        try
+        {
+            test(scope);
+        }
+        catch (Exception exception)
+        {
+            failure = exception;
+        }
+        finally
+        {
+            failure = scope.Cleanup(failure);
+            try
+            {
+                System.Windows.Threading.Dispatcher.CurrentDispatcher.InvokeShutdown();
+            }
+            catch (Exception exception)
+            {
+                failure ??= exception;
+            }
+        }
+    });
+    thread.SetApartmentState(ApartmentState.STA);
+    thread.Start();
+    thread.Join();
+
+    if (failure is not null)
+    {
+        ExceptionDispatchInfo.Capture(failure).Throw();
+    }
+}
+
 static void CoalescesOverlappingRefreshRequests()
 {
     var runner = new CoalescingRefreshRunner();
@@ -784,60 +822,44 @@ static void AppliesCreditExpiryCommands()
 
 static void ReRendersCreditExpiryPreferenceWithoutRefresh()
 {
-    Exception? failure = null;
-    var thread = new Thread(() =>
+    RunStaWpfTest(scope =>
     {
-        try
+        WithTemporarySettingsFile(path =>
         {
-            WithTemporarySettingsFile(path =>
-            {
-                var provider = new CountingUsageProvider();
-                using (var coordinator = new IndicatorCoordinator(
-                           new CodexWindowTracker(),
-                           provider,
-                           new UsageOverlayWindow(),
-                           new UserSettingsStore(path)))
-                {
-                    coordinator.SetCreditExpiryEnabled(true);
-                    coordinator.SetCreditExpiryEnabled(true);
-                    AssertEqual(true, new UserSettingsStore(path).Load().CreditExpiryEnabled);
-                    AssertEqual(0, provider.ReadCount);
+            var provider = new CountingUsageProvider();
+            var overlay = scope.TrackWindow(new UsageOverlayWindow());
+            var coordinator = scope.TrackResource(new IndicatorCoordinator(
+                new CodexWindowTracker(),
+                provider,
+                overlay,
+                new UserSettingsStore(path)));
+            coordinator.SetCreditExpiryEnabled(true);
+            coordinator.SetCreditExpiryEnabled(true);
+            AssertEqual(true, new UserSettingsStore(path).Load().CreditExpiryEnabled);
+            AssertEqual(0, provider.ReadCount);
 
-                    coordinator.SetCreditExpiryEnabled(false);
-                    AssertEqual(false, new UserSettingsStore(path).Load().CreditExpiryEnabled);
-                    AssertEqual(0, provider.ReadCount);
-                }
+            coordinator.SetCreditExpiryEnabled(false);
+            AssertEqual(false, new UserSettingsStore(path).Load().CreditExpiryEnabled);
+            AssertEqual(0, provider.ReadCount);
 
-                var disabledStore = new UserSettingsStore(path);
-                disabledStore.Save(UserSettings.Default with { Enabled = false });
-                var disabledOverlay = new UsageOverlayWindow();
-                var disabledHandle = new System.Windows.Interop.WindowInteropHelper(disabledOverlay).EnsureHandle();
-                using var disabledCoordinator = new IndicatorCoordinator(
-                    new CodexWindowTracker(),
-                    provider,
-                    disabledOverlay,
-                    disabledStore);
-                typeof(IndicatorCoordinator)
-                    .GetField("_activeCodexWindow", BindingFlags.Instance | BindingFlags.NonPublic)!
-                    .SetValue(disabledCoordinator, disabledHandle);
+            var disabledStore = new UserSettingsStore(path);
+            disabledStore.Save(UserSettings.Default with { Enabled = false });
+            var disabledOverlay = scope.TrackWindow(new UsageOverlayWindow());
+            var disabledHandle = new System.Windows.Interop.WindowInteropHelper(disabledOverlay).EnsureHandle();
+            var disabledCoordinator = scope.TrackResource(new IndicatorCoordinator(
+                new CodexWindowTracker(),
+                provider,
+                disabledOverlay,
+                disabledStore));
+            typeof(IndicatorCoordinator)
+                .GetField("_activeCodexWindow", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(disabledCoordinator, disabledHandle);
 
-                disabledCoordinator.SetCreditExpiryEnabled(true);
-                AssertEqual(false, disabledOverlay.IsVisible);
-                AssertEqual(0, provider.ReadCount);
-            });
-        }
-        catch (Exception exception)
-        {
-            failure = exception;
-        }
+            disabledCoordinator.SetCreditExpiryEnabled(true);
+            AssertEqual(false, disabledOverlay.IsVisible);
+            AssertEqual(0, provider.ReadCount);
+        });
     });
-    thread.SetApartmentState(ApartmentState.STA);
-    thread.Start();
-    thread.Join();
-    if (failure is not null)
-    {
-        throw failure;
-    }
 }
 
 static void ChecksForUpdatesWithoutDownloadingAssets()
@@ -3063,7 +3085,7 @@ static void ParsesWindowDurationsAndIsolatesCodexBucket()
     var windowsJ = AppServerResponses.ExtractRateLimitWindows(docJ.RootElement);
     AssertEqual(1, windowsJ.Count);
     AssertEqual(35, windowsJ[0].UsedPercent);
-    AssertEqual((int?)300, windowsJ[0].WindowDurationMins);
+    AssertEqual(300, windowsJ[0].WindowDurationMins!.Value);
     AssertEqual(RateLimitWindowKind.FiveHour, windowsJ[0].Kind);
 
     // K. Keyed Codex bucket without an embedded limitId is accepted
@@ -3072,7 +3094,7 @@ static void ParsesWindowDurationsAndIsolatesCodexBucket()
     var windowsK = AppServerResponses.ExtractRateLimitWindows(docK.RootElement);
     AssertEqual(1, windowsK.Count);
     AssertEqual(40, windowsK[0].UsedPercent);
-    AssertEqual((int?)300, windowsK[0].WindowDurationMins);
+    AssertEqual(300, windowsK[0].WindowDurationMins!.Value);
     AssertEqual(RateLimitWindowKind.FiveHour, windowsK[0].Kind);
 
     // L. Malformed numeric embedded limitId must fail closed
@@ -3202,325 +3224,325 @@ static void AppliesUsageWindowCommands()
 
 static void ReRendersUsageWindowPreferenceWithoutRefresh()
 {
-    Exception? failure = null;
-    var thread = new Thread(() =>
+    RunStaWpfTest(scope =>
     {
-        try
+        WithTemporarySettingsFile(path =>
         {
-            WithTemporarySettingsFile(path =>
-            {
-                var store = new UserSettingsStore(path);
-                store.Save(UserSettings.Default with { UsageWindow = UsageWindowPreference.FiveHour });
-                var provider = new CountingUsageProvider();
-                var overlay = new UsageOverlayWindow();
-                var dummyWindow = new UsageOverlayWindow();
-                var dummyHandle = new System.Windows.Interop.WindowInteropHelper(dummyWindow).EnsureHandle();
-                NativeMethods.SetWindowPos(dummyHandle, IntPtr.Zero, 0, 0, 1200, 800, 0);
+            var store = new UserSettingsStore(path);
+            store.Save(UserSettings.Default with { UsageWindow = UsageWindowPreference.FiveHour });
+            var provider = new CountingUsageProvider();
+            var overlay = scope.TrackWindow(new UsageOverlayWindow());
+            var dummyWindow = scope.TrackWindow(new UsageOverlayWindow());
+            var dummyHandle = new System.Windows.Interop.WindowInteropHelper(dummyWindow).EnsureHandle();
+            NativeMethods.SetWindowPos(dummyHandle, IntPtr.Zero, 0, 0, 1200, 800, 0);
 
-                using var coordinator = new IndicatorCoordinator(
-                    new CodexWindowTracker(),
-                    provider,
-                    overlay,
-                    store);
+            var coordinator = scope.TrackResource(new IndicatorCoordinator(
+                new CodexWindowTracker(),
+                provider,
+                overlay,
+                store));
 
-                typeof(IndicatorCoordinator)
-                    .GetField("_activeCodexWindow", BindingFlags.Instance | BindingFlags.NonPublic)!
-                    .SetValue(coordinator, dummyHandle);
+            typeof(IndicatorCoordinator)
+                .GetField("_activeCodexWindow", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(coordinator, dummyHandle);
 
-                coordinator.RefreshAsync(force: true).GetAwaiter().GetResult();
+            coordinator.RefreshAsync(force: true).GetAwaiter().GetResult();
 
-                // 1. Initial preference (FiveHour) selects one real snapshot
-                AssertEqual(1, provider.ReadCount);
-                AssertEqual(UsageWindowPreference.FiveHour, store.Load().UsageWindow);
-                AssertEqual(50, coordinator.Snapshot!.RemainingPercent);
-                AssertEqual(RateLimitWindowKind.FiveHour, coordinator.Snapshot.WindowKind);
-                AssertEqual("5h 50% left", overlay.UsageLabelText);
+            // 1. Initial preference (FiveHour) selects one real snapshot
+            AssertEqual(1, provider.ReadCount);
+            AssertEqual(UsageWindowPreference.FiveHour, store.Load().UsageWindow);
+            AssertEqual(50, coordinator.Snapshot!.RemainingPercent);
+            AssertEqual(RateLimitWindowKind.FiveHour, coordinator.Snapshot.WindowKind);
+            AssertEqual("5h 50% left", overlay.UsageLabelText);
 
-                // 2. Change preference to the other window (Weekly)
-                coordinator.SetUsageWindowPreference(UsageWindowPreference.Weekly);
+            // 2. Change preference to the other window (Weekly)
+            coordinator.SetUsageWindowPreference(UsageWindowPreference.Weekly);
 
-                // 3. Selected snapshot/UI changes accordingly
-                AssertEqual(70, coordinator.Snapshot!.RemainingPercent);
-                AssertEqual(RateLimitWindowKind.Weekly, coordinator.Snapshot.WindowKind);
-                AssertEqual("Weekly 70% left", overlay.UsageLabelText);
+            // 3. Selected snapshot/UI changes accordingly
+            AssertEqual(70, coordinator.Snapshot!.RemainingPercent);
+            AssertEqual(RateLimitWindowKind.Weekly, coordinator.Snapshot.WindowKind);
+            AssertEqual("Weekly 70% left", overlay.UsageLabelText);
 
-                // 4. Provider ReadCount does not increase because of the preference change
-                AssertEqual(1, provider.ReadCount);
+            // 4. Provider ReadCount does not increase because of the preference change
+            AssertEqual(1, provider.ReadCount);
 
-                // 5. Persisted setting changes
-                AssertEqual(UsageWindowPreference.Weekly, store.Load().UsageWindow);
+            // 5. Persisted setting changes
+            AssertEqual(UsageWindowPreference.Weekly, store.Load().UsageWindow);
 
-                // 6. Switch back to FiveHour and Auto - still no provider refresh
-                coordinator.SetUsageWindowPreference(UsageWindowPreference.FiveHour);
-                AssertEqual(1, provider.ReadCount);
-                AssertEqual(50, coordinator.Snapshot!.RemainingPercent);
-                AssertEqual(RateLimitWindowKind.FiveHour, coordinator.Snapshot.WindowKind);
-                AssertEqual("5h 50% left", overlay.UsageLabelText);
+            // 6. Switch back to FiveHour and Auto - still no provider refresh
+            coordinator.SetUsageWindowPreference(UsageWindowPreference.FiveHour);
+            AssertEqual(1, provider.ReadCount);
+            AssertEqual(50, coordinator.Snapshot!.RemainingPercent);
+            AssertEqual(RateLimitWindowKind.FiveHour, coordinator.Snapshot.WindowKind);
+            AssertEqual("5h 50% left", overlay.UsageLabelText);
 
-                coordinator.SetUsageWindowPreference(UsageWindowPreference.Auto);
-                AssertEqual(1, provider.ReadCount);
-                AssertEqual(UsageWindowPreference.Auto, store.Load().UsageWindow);
-                AssertEqual(50, coordinator.Snapshot!.RemainingPercent);
-                AssertEqual(RateLimitWindowKind.FiveHour, coordinator.Snapshot.WindowKind);
-                AssertEqual("5h 50% left", overlay.UsageLabelText);
-            });
-        }
-        catch (Exception exception)
-        {
-            failure = exception;
-        }
+            coordinator.SetUsageWindowPreference(UsageWindowPreference.Auto);
+            AssertEqual(1, provider.ReadCount);
+            AssertEqual(UsageWindowPreference.Auto, store.Load().UsageWindow);
+            AssertEqual(50, coordinator.Snapshot!.RemainingPercent);
+            AssertEqual(RateLimitWindowKind.FiveHour, coordinator.Snapshot.WindowKind);
+            AssertEqual("5h 50% left", overlay.UsageLabelText);
+        });
     });
-    thread.SetApartmentState(ApartmentState.STA);
-    thread.Start();
-    thread.Join();
-    if (failure is not null)
-    {
-        throw failure;
-    }
 }
 
 static void DistinguishesProviderFailureFromSelectionUnavailable()
 {
-    Exception? failure = null;
-    var thread = new Thread(() =>
+    RunStaWpfTest(scope =>
     {
-        try
+        WithTemporarySettingsFile(path =>
         {
-            WithTemporarySettingsFile(path =>
+            var store = new UserSettingsStore(path);
+            var overlay = scope.TrackWindow(new UsageOverlayWindow());
+            var dummyWindow = scope.TrackWindow(new UsageOverlayWindow());
+            var dummyHandle = new System.Windows.Interop.WindowInteropHelper(dummyWindow).EnsureHandle();
+            NativeMethods.SetWindowPos(dummyHandle, IntPtr.Zero, 0, 0, 1200, 800, 0);
+
+            var failingProvider = new ThrowingUsageProvider(new InvalidOperationException("CLI timeout"));
+            var coordinator = scope.TrackResource(new IndicatorCoordinator(
+                new CodexWindowTracker(),
+                failingProvider,
+                overlay,
+                store));
+
+            typeof(IndicatorCoordinator)
+                .GetField("_activeCodexWindow", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(coordinator, dummyHandle);
+
+            // 1. FiveHour preference + provider exception -> Usage unavailable
+            coordinator.SetUsageWindowPreference(UsageWindowPreference.FiveHour);
+            coordinator.RefreshAsync(force: true).GetAwaiter().GetResult();
+            AssertEqual("Usage unavailable", overlay.UsageLabelText);
+            AssertEqual(true, overlay.IsClickable);
+
+            // 2. Weekly preference + provider exception -> Usage unavailable
+            coordinator.SetUsageWindowPreference(UsageWindowPreference.Weekly);
+            coordinator.RefreshAsync(force: true).GetAwaiter().GetResult();
+            AssertEqual("Usage unavailable", overlay.UsageLabelText);
+            AssertEqual(true, overlay.IsClickable);
+
+            // 6. Provider-error retry behavior remains unchanged
+            var retryTriggered = 0;
+            overlay.RetryRequested += (_, _) => retryTriggered++;
+            var mouseEventArgs = new System.Windows.Input.MouseButtonEventArgs(
+                System.Windows.Input.Mouse.PrimaryDevice,
+                0,
+                System.Windows.Input.MouseButton.Left)
             {
-                var store = new UserSettingsStore(path);
-                var overlay = new UsageOverlayWindow();
-                var dummyWindow = new UsageOverlayWindow();
-                var dummyHandle = new System.Windows.Interop.WindowInteropHelper(dummyWindow).EnsureHandle();
-                NativeMethods.SetWindowPos(dummyHandle, IntPtr.Zero, 0, 0, 1200, 800, 0);
+                RoutedEvent = System.Windows.UIElement.MouseLeftButtonUpEvent
+            };
+            overlay.RaiseEvent(mouseEventArgs);
+            AssertEqual(1, retryTriggered);
+        });
 
-                var failingProvider = new ThrowingUsageProvider(new InvalidOperationException("CLI timeout"));
-                using var coordinator = new IndicatorCoordinator(
-                    new CodexWindowTracker(),
-                    failingProvider,
-                    overlay,
-                    store);
-
-                typeof(IndicatorCoordinator)
-                    .GetField("_activeCodexWindow", BindingFlags.Instance | BindingFlags.NonPublic)!
-                    .SetValue(coordinator, dummyHandle);
-
-                // 1. FiveHour preference + provider exception -> Usage unavailable
-                coordinator.SetUsageWindowPreference(UsageWindowPreference.FiveHour);
-                coordinator.RefreshAsync(force: true).GetAwaiter().GetResult();
-                AssertEqual("Usage unavailable", overlay.UsageLabelText);
-                AssertEqual(true, overlay.IsClickable);
-
-                // 2. Weekly preference + provider exception -> Usage unavailable
-                coordinator.SetUsageWindowPreference(UsageWindowPreference.Weekly);
-                coordinator.RefreshAsync(force: true).GetAwaiter().GetResult();
-                AssertEqual("Usage unavailable", overlay.UsageLabelText);
-                AssertEqual(true, overlay.IsClickable);
-
-                // 6. Provider-error retry behavior remains unchanged
-                var retryTriggered = 0;
-                overlay.RetryRequested += (_, _) => retryTriggered++;
-                var mouseEventArgs = new System.Windows.Input.MouseButtonEventArgs(
-                    System.Windows.Input.Mouse.PrimaryDevice,
-                    0,
-                    System.Windows.Input.MouseButton.Left)
-                {
-                    RoutedEvent = System.Windows.UIElement.MouseLeftButtonUpEvent
-                };
-                overlay.RaiseEvent(mouseEventArgs);
-                AssertEqual(1, retryTriggered);
-            });
-
-            // 3. Successful reading + FiveHour absent -> 5h unavailable
-            WithTemporarySettingsFile(path =>
-            {
-                var store = new UserSettingsStore(path);
-                store.Save(UserSettings.Default with { UsageWindow = UsageWindowPreference.FiveHour });
-                var overlay = new UsageOverlayWindow();
-                var dummyWindow = new UsageOverlayWindow();
-                var dummyHandle = new System.Windows.Interop.WindowInteropHelper(dummyWindow).EnsureHandle();
-                NativeMethods.SetWindowPos(dummyHandle, IntPtr.Zero, 0, 0, 1200, 800, 0);
-
-                var weeklyOnlyProvider = new SingleReadingUsageProvider(new UsageReading(
-                    "acc",
-                    new[] { new RateLimitWindow(30, DateTimeOffset.UtcNow.AddDays(2), 10080) }));
-
-                using var coordinator = new IndicatorCoordinator(
-                    new CodexWindowTracker(),
-                    weeklyOnlyProvider,
-                    overlay,
-                    store);
-
-                typeof(IndicatorCoordinator)
-                    .GetField("_activeCodexWindow", BindingFlags.Instance | BindingFlags.NonPublic)!
-                    .SetValue(coordinator, dummyHandle);
-
-                coordinator.RefreshAsync(force: true).GetAwaiter().GetResult();
-                AssertEqual("5h unavailable", overlay.UsageLabelText);
-                AssertEqual(false, overlay.IsClickable);
-            });
-
-            // 4. Successful reading + Weekly absent -> Weekly unavailable
-            WithTemporarySettingsFile(path =>
-            {
-                var store = new UserSettingsStore(path);
-                store.Save(UserSettings.Default with { UsageWindow = UsageWindowPreference.Weekly });
-                var overlay = new UsageOverlayWindow();
-                var dummyWindow = new UsageOverlayWindow();
-                var dummyHandle = new System.Windows.Interop.WindowInteropHelper(dummyWindow).EnsureHandle();
-                NativeMethods.SetWindowPos(dummyHandle, IntPtr.Zero, 0, 0, 1200, 800, 0);
-
-                var fiveHourOnlyProvider = new SingleReadingUsageProvider(new UsageReading(
-                    "acc",
-                    new[] { new RateLimitWindow(40, DateTimeOffset.UtcNow.AddHours(2), 300) }));
-
-                using var coordinator = new IndicatorCoordinator(
-                    new CodexWindowTracker(),
-                    fiveHourOnlyProvider,
-                    overlay,
-                    store);
-
-                typeof(IndicatorCoordinator)
-                    .GetField("_activeCodexWindow", BindingFlags.Instance | BindingFlags.NonPublic)!
-                    .SetValue(coordinator, dummyHandle);
-
-                coordinator.RefreshAsync(force: true).GetAwaiter().GetResult();
-                AssertEqual("Weekly unavailable", overlay.UsageLabelText);
-                AssertEqual(false, overlay.IsClickable);
-            });
-
-            // 5. Auto with no usable selectable window -> generic Usage unavailable
-            WithTemporarySettingsFile(path =>
-            {
-                var store = new UserSettingsStore(path);
-                store.Save(UserSettings.Default with { UsageWindow = UsageWindowPreference.Auto });
-                var overlay = new UsageOverlayWindow();
-                var dummyWindow = new UsageOverlayWindow();
-                var dummyHandle = new System.Windows.Interop.WindowInteropHelper(dummyWindow).EnsureHandle();
-                NativeMethods.SetWindowPos(dummyHandle, IntPtr.Zero, 0, 0, 1200, 800, 0);
-
-                var expiredProvider = new SingleReadingUsageProvider(new UsageReading(
-                    "acc",
-                    new[] { new RateLimitWindow(40, DateTimeOffset.UtcNow.AddHours(-1), 300) }));
-
-                using var coordinator = new IndicatorCoordinator(
-                    new CodexWindowTracker(),
-                    expiredProvider,
-                    overlay,
-                    store);
-
-                typeof(IndicatorCoordinator)
-                    .GetField("_activeCodexWindow", BindingFlags.Instance | BindingFlags.NonPublic)!
-                    .SetValue(coordinator, dummyHandle);
-
-                coordinator.RefreshAsync(force: true).GetAwaiter().GetResult();
-                AssertEqual("Usage unavailable", overlay.UsageLabelText);
-            });
-        }
-        catch (Exception exception)
+        // 3. Successful reading + FiveHour absent -> 5h unavailable
+        WithTemporarySettingsFile(path =>
         {
-            failure = exception;
-        }
+            var store = new UserSettingsStore(path);
+            store.Save(UserSettings.Default with { UsageWindow = UsageWindowPreference.FiveHour });
+            var overlay = scope.TrackWindow(new UsageOverlayWindow());
+            var dummyWindow = scope.TrackWindow(new UsageOverlayWindow());
+            var dummyHandle = new System.Windows.Interop.WindowInteropHelper(dummyWindow).EnsureHandle();
+            NativeMethods.SetWindowPos(dummyHandle, IntPtr.Zero, 0, 0, 1200, 800, 0);
+
+            var weeklyOnlyProvider = new SingleReadingUsageProvider(new UsageReading(
+                "acc",
+                new[] { new RateLimitWindow(30, DateTimeOffset.UtcNow.AddDays(2), 10080) }));
+
+            var coordinator = scope.TrackResource(new IndicatorCoordinator(
+                new CodexWindowTracker(),
+                weeklyOnlyProvider,
+                overlay,
+                store));
+
+            typeof(IndicatorCoordinator)
+                .GetField("_activeCodexWindow", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(coordinator, dummyHandle);
+
+            coordinator.RefreshAsync(force: true).GetAwaiter().GetResult();
+            AssertEqual("5h unavailable", overlay.UsageLabelText);
+            AssertEqual(false, overlay.IsClickable);
+        });
+
+        // 4. Successful reading + Weekly absent -> Weekly unavailable
+        WithTemporarySettingsFile(path =>
+        {
+            var store = new UserSettingsStore(path);
+            store.Save(UserSettings.Default with { UsageWindow = UsageWindowPreference.Weekly });
+            var overlay = scope.TrackWindow(new UsageOverlayWindow());
+            var dummyWindow = scope.TrackWindow(new UsageOverlayWindow());
+            var dummyHandle = new System.Windows.Interop.WindowInteropHelper(dummyWindow).EnsureHandle();
+            NativeMethods.SetWindowPos(dummyHandle, IntPtr.Zero, 0, 0, 1200, 800, 0);
+
+            var fiveHourOnlyProvider = new SingleReadingUsageProvider(new UsageReading(
+                "acc",
+                new[] { new RateLimitWindow(40, DateTimeOffset.UtcNow.AddHours(2), 300) }));
+
+            var coordinator = scope.TrackResource(new IndicatorCoordinator(
+                new CodexWindowTracker(),
+                fiveHourOnlyProvider,
+                overlay,
+                store));
+
+            typeof(IndicatorCoordinator)
+                .GetField("_activeCodexWindow", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(coordinator, dummyHandle);
+
+            coordinator.RefreshAsync(force: true).GetAwaiter().GetResult();
+            AssertEqual("Weekly unavailable", overlay.UsageLabelText);
+            AssertEqual(false, overlay.IsClickable);
+        });
+
+        // 5. Auto with no usable selectable window -> generic Usage unavailable
+        WithTemporarySettingsFile(path =>
+        {
+            var store = new UserSettingsStore(path);
+            store.Save(UserSettings.Default with { UsageWindow = UsageWindowPreference.Auto });
+            var overlay = scope.TrackWindow(new UsageOverlayWindow());
+            var dummyWindow = scope.TrackWindow(new UsageOverlayWindow());
+            var dummyHandle = new System.Windows.Interop.WindowInteropHelper(dummyWindow).EnsureHandle();
+            NativeMethods.SetWindowPos(dummyHandle, IntPtr.Zero, 0, 0, 1200, 800, 0);
+
+            var expiredProvider = new SingleReadingUsageProvider(new UsageReading(
+                "acc",
+                new[] { new RateLimitWindow(40, DateTimeOffset.UtcNow.AddHours(-1), 300) }));
+
+            var coordinator = scope.TrackResource(new IndicatorCoordinator(
+                new CodexWindowTracker(),
+                expiredProvider,
+                overlay,
+                store));
+
+            typeof(IndicatorCoordinator)
+                .GetField("_activeCodexWindow", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(coordinator, dummyHandle);
+
+            coordinator.RefreshAsync(force: true).GetAwaiter().GetResult();
+            AssertEqual("Usage unavailable", overlay.UsageLabelText);
+        });
     });
-    thread.SetApartmentState(ApartmentState.STA);
-    thread.Start();
-    thread.Join();
-    if (failure is not null)
-    {
-        throw failure;
-    }
 }
 
 static void StaleCacheDoesNotResurrectAfterProviderFailure()
 {
-    Exception? failure = null;
-    var thread = new Thread(() =>
+    RunStaWpfTest(scope =>
     {
-        try
+        WithTemporarySettingsFile(path =>
         {
-            WithTemporarySettingsFile(path =>
-            {
-                var store = new UserSettingsStore(path);
-                store.Save(UserSettings.Default with { UsageWindow = UsageWindowPreference.FiveHour });
-                var overlay = new UsageOverlayWindow();
-                var dummyWindow = new UsageOverlayWindow();
-                var dummyHandle = new System.Windows.Interop.WindowInteropHelper(dummyWindow).EnsureHandle();
-                NativeMethods.SetWindowPos(dummyHandle, IntPtr.Zero, 0, 0, 1200, 800, 0);
+            var store = new UserSettingsStore(path);
+            store.Save(UserSettings.Default with { UsageWindow = UsageWindowPreference.FiveHour });
+            var overlay = scope.TrackWindow(new UsageOverlayWindow());
+            var dummyWindow = scope.TrackWindow(new UsageOverlayWindow());
+            var dummyHandle = new System.Windows.Interop.WindowInteropHelper(dummyWindow).EnsureHandle();
+            NativeMethods.SetWindowPos(dummyHandle, IntPtr.Zero, 0, 0, 1200, 800, 0);
 
-                var provider = new SequenceUsageProvider();
-                var validReading1 = new UsageReading(
-                    "acc",
-                    new[]
-                    {
-                        new RateLimitWindow(50, DateTimeOffset.UtcNow.AddHours(2), 300),
-                        new RateLimitWindow(30, DateTimeOffset.UtcNow.AddDays(3), 10080)
-                    });
-                provider.EnqueueSuccess(validReading1);
-                provider.EnqueueFailure(new InvalidOperationException("CLI timeout"));
-                var validReading2 = new UsageReading(
-                    "acc",
-                    new[]
-                    {
-                        new RateLimitWindow(40, DateTimeOffset.UtcNow.AddHours(2), 300),
-                        new RateLimitWindow(25, DateTimeOffset.UtcNow.AddDays(3), 10080)
-                    });
-                provider.EnqueueSuccess(validReading2);
+            var provider = new SequenceUsageProvider();
+            var validReading1 = new UsageReading(
+                "acc",
+                new[]
+                {
+                    new RateLimitWindow(50, DateTimeOffset.UtcNow.AddHours(2), 300),
+                    new RateLimitWindow(30, DateTimeOffset.UtcNow.AddDays(3), 10080)
+                });
+            provider.EnqueueSuccess(validReading1);
+            provider.EnqueueFailure(new InvalidOperationException("CLI timeout"));
+            var validReading2 = new UsageReading(
+                "acc",
+                new[]
+                {
+                    new RateLimitWindow(40, DateTimeOffset.UtcNow.AddHours(2), 300),
+                    new RateLimitWindow(25, DateTimeOffset.UtcNow.AddDays(3), 10080)
+                });
+            provider.EnqueueSuccess(validReading2);
 
-                using var coordinator = new IndicatorCoordinator(
-                    new CodexWindowTracker(),
-                    provider,
-                    overlay,
-                    store);
+            var coordinator = scope.TrackResource(new IndicatorCoordinator(
+                new CodexWindowTracker(),
+                provider,
+                overlay,
+                store));
 
-                typeof(IndicatorCoordinator)
-                    .GetField("_activeCodexWindow", BindingFlags.Instance | BindingFlags.NonPublic)!
-                    .SetValue(coordinator, dummyHandle);
+            typeof(IndicatorCoordinator)
+                .GetField("_activeCodexWindow", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(coordinator, dummyHandle);
 
-                // 1-3. Successful initial read with FiveHour preference
-                coordinator.RefreshAsync(force: true).GetAwaiter().GetResult();
-                AssertEqual(1, provider.ReadCount);
-                AssertEqual(50, coordinator.Snapshot!.RemainingPercent);
-                AssertEqual(RateLimitWindowKind.FiveHour, coordinator.Snapshot.WindowKind);
-                AssertEqual("5h 50% left", overlay.UsageLabelText);
+            // 1-3. Successful initial read with FiveHour preference
+            coordinator.RefreshAsync(force: true).GetAwaiter().GetResult();
+            AssertEqual(1, provider.ReadCount);
+            AssertEqual(50, coordinator.Snapshot!.RemainingPercent);
+            AssertEqual(RateLimitWindowKind.FiveHour, coordinator.Snapshot.WindowKind);
+            AssertEqual("5h 50% left", overlay.UsageLabelText);
 
-                // 4-6. Later refresh fails -> UI becomes "Usage unavailable" and retry is clickable
-                coordinator.RefreshAsync(force: true).GetAwaiter().GetResult();
-                AssertEqual(2, provider.ReadCount);
-                AssertEqual("Usage unavailable", overlay.UsageLabelText);
-                AssertEqual(true, overlay.IsClickable);
-                AssertEqual(true, coordinator.Snapshot is null);
+            // 4-6. Later refresh fails -> UI becomes "Usage unavailable" and retry is clickable
+            coordinator.RefreshAsync(force: true).GetAwaiter().GetResult();
+            AssertEqual(2, provider.ReadCount);
+            AssertEqual("Usage unavailable", overlay.UsageLabelText);
+            AssertEqual(true, overlay.IsClickable);
+            AssertEqual(true, coordinator.Snapshot is null);
 
-                // 7-8. Change preference to Weekly -> persists, but does NOT resurrect cached weekly reading
-                coordinator.SetUsageWindowPreference(UsageWindowPreference.Weekly);
-                AssertEqual(UsageWindowPreference.Weekly, store.Load().UsageWindow);
-                AssertEqual(2, provider.ReadCount);
-                AssertEqual("Usage unavailable", overlay.UsageLabelText);
-                AssertEqual(true, overlay.IsClickable);
-                AssertEqual(true, coordinator.Snapshot is null);
+            // 7-8. Change preference to Weekly -> persists, but does NOT resurrect cached weekly reading
+            coordinator.SetUsageWindowPreference(UsageWindowPreference.Weekly);
+            AssertEqual(UsageWindowPreference.Weekly, store.Load().UsageWindow);
+            AssertEqual(2, provider.ReadCount);
+            AssertEqual("Usage unavailable", overlay.UsageLabelText);
+            AssertEqual(true, overlay.IsClickable);
+            AssertEqual(true, coordinator.Snapshot is null);
 
-                // 9-11. Provider succeeds on next refresh -> fresh Weekly reading is applied
-                coordinator.RefreshAsync(force: true).GetAwaiter().GetResult();
-                AssertEqual(3, provider.ReadCount);
-                AssertEqual(75, coordinator.Snapshot!.RemainingPercent);
-                AssertEqual(RateLimitWindowKind.Weekly, coordinator.Snapshot.WindowKind);
-                AssertEqual("Weekly 75% left", overlay.UsageLabelText);
-            });
-        }
-        catch (Exception exception)
-        {
-            failure = exception;
-        }
-        finally
-        {
-            System.Windows.Threading.Dispatcher.CurrentDispatcher.InvokeShutdown();
-        }
+            // 9-11. Provider succeeds on next refresh -> fresh Weekly reading is applied
+            coordinator.RefreshAsync(force: true).GetAwaiter().GetResult();
+            AssertEqual(3, provider.ReadCount);
+            AssertEqual(75, coordinator.Snapshot!.RemainingPercent);
+            AssertEqual(RateLimitWindowKind.Weekly, coordinator.Snapshot.WindowKind);
+            AssertEqual("Weekly 75% left", overlay.UsageLabelText);
+        });
     });
-    thread.SetApartmentState(ApartmentState.STA);
-    thread.Start();
-    thread.Join();
-    if (failure is not null)
+}
+
+sealed class StaWpfTestScope
+{
+    private readonly List<IDisposable> _resources = [];
+    private readonly List<Window> _windows = [];
+
+    internal T TrackResource<T>(T resource)
+        where T : IDisposable
     {
-        throw failure;
+        _resources.Add(resource);
+        return resource;
+    }
+
+    internal T TrackWindow<T>(T window)
+        where T : Window
+    {
+        _windows.Add(window);
+        return window;
+    }
+
+    internal Exception? Cleanup(Exception? failure)
+    {
+        for (var index = _resources.Count - 1; index >= 0; index--)
+        {
+            try
+            {
+                _resources[index].Dispose();
+            }
+            catch (Exception exception)
+            {
+                failure ??= exception;
+            }
+        }
+
+        for (var index = _windows.Count - 1; index >= 0; index--)
+        {
+            try
+            {
+                _windows[index].Close();
+            }
+            catch (Exception exception)
+            {
+                failure ??= exception;
+            }
+        }
+
+        return failure;
     }
 }
 
