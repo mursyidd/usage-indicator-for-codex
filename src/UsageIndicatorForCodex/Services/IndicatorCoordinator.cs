@@ -16,6 +16,9 @@ internal sealed class IndicatorCoordinator : IDisposable
     private UserSettings _settings;
     private nint _activeCodexWindow;
     private bool _activeCodexWindowIsMinimized;
+    private IndicatorState _lastState = IndicatorState.Loading;
+    private UnavailableReason _lastUnavailableReason = UnavailableReason.Provider;
+    private UsageReading? _reading;
     private UsageSnapshot? _snapshot;
     private DateTimeOffset _lastRefresh = DateTimeOffset.MinValue;
     private int _refreshGeneration;
@@ -83,6 +86,50 @@ internal sealed class IndicatorCoordinator : IDisposable
         }
     }
 
+    public void SetUsageWindowPreference(UsageWindowPreference preference)
+    {
+        if (_disposed)
+        {
+            throw new ObjectDisposedException(nameof(IndicatorCoordinator));
+        }
+
+        if (_settings.UsageWindow == preference)
+        {
+            return;
+        }
+
+        var updated = _settings with { UsageWindow = preference };
+        _settingsStore.Save(updated);
+        _settings = updated;
+        if (!_settings.Enabled)
+        {
+            return;
+        }
+
+        if (_lastState == IndicatorState.Unavailable && _lastUnavailableReason == UnavailableReason.Provider)
+        {
+            UpdatePlacement();
+            return;
+        }
+
+        if (_reading is not null)
+        {
+            _snapshot = IndicatorPresentation.SelectSnapshot(_reading, _settings.UsageWindow);
+            if (_snapshot is not null)
+            {
+                Render(IndicatorState.Available, _snapshot);
+            }
+            else
+            {
+                Render(IndicatorState.Unavailable, null, UnavailableReason.Selection);
+            }
+        }
+        else
+        {
+            UpdatePlacement();
+        }
+    }
+
     private void TrackerOnWindowChanged(object? sender, CodexWindowChangedEventArgs eventArgs)
     {
         _ = _overlay.Dispatcher.InvokeAsync(async () =>
@@ -136,8 +183,6 @@ internal sealed class IndicatorCoordinator : IDisposable
         });
     }
 
-    private Task RefreshAsync(bool force) => _refreshRunner.RunAsync(cancellationToken => RefreshOnceAsync(force, cancellationToken));
-
     private async Task RefreshOnceAsync(bool force, CancellationToken cancellationToken)
     {
         if (_disposed
@@ -153,7 +198,7 @@ internal sealed class IndicatorCoordinator : IDisposable
         Render(IndicatorState.Loading, null);
         try
         {
-            var snapshot = await _usageProvider.ReadAsync(cancellationToken);
+            var reading = await _usageProvider.ReadAsync(cancellationToken);
             if (_disposed
                 || cancellationToken.IsCancellationRequested
                 || generation != _refreshGeneration
@@ -163,7 +208,7 @@ internal sealed class IndicatorCoordinator : IDisposable
                 return;
             }
 
-            ApplySnapshot(snapshot);
+            ApplyReading(reading);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -176,33 +221,46 @@ internal sealed class IndicatorCoordinator : IDisposable
                 && !_activeCodexWindowIsMinimized)
             {
                 _lastRefresh = DateTimeOffset.UtcNow;
-                Render(IndicatorState.Unavailable, null);
+                _snapshot = null;
+                Render(IndicatorState.Unavailable, null, UnavailableReason.Provider);
             }
         }
     }
 
-    private void ApplySnapshot(UsageSnapshot snapshot)
+    private void ApplyReading(UsageReading reading)
     {
-        if (_snapshot is not null && !string.Equals(_snapshot.AccountFingerprint, snapshot.AccountFingerprint, StringComparison.Ordinal))
+        if (_reading is not null && !string.Equals(_reading.AccountFingerprint, reading.AccountFingerprint, StringComparison.Ordinal))
         {
             InvalidateUsage();
             Render(IndicatorState.Loading, null);
         }
 
-        _snapshot = snapshot;
+        _reading = reading;
         _lastRefresh = DateTimeOffset.UtcNow;
-        Render(IndicatorState.Available, snapshot);
+        _snapshot = IndicatorPresentation.SelectSnapshot(reading, _settings.UsageWindow);
+        if (_snapshot is not null)
+        {
+            Render(IndicatorState.Available, _snapshot);
+        }
+        else
+        {
+            Render(IndicatorState.Unavailable, null, UnavailableReason.Selection);
+        }
     }
 
     private void InvalidateUsage()
     {
         _refreshGeneration++;
+        _reading = null;
         _snapshot = null;
         _lastRefresh = DateTimeOffset.MinValue;
     }
 
-    private void Render(IndicatorState state, UsageSnapshot? snapshot)
+    private void Render(IndicatorState state, UsageSnapshot? snapshot, UnavailableReason unavailableReason = UnavailableReason.Provider)
     {
+        _lastState = state;
+        _lastUnavailableReason = unavailableReason;
+
         if (_activeCodexWindow == 0
             || _activeCodexWindowIsMinimized
             || !_tracker.TryGetWindowRect(_activeCodexWindow, out var rect))
@@ -215,7 +273,9 @@ internal sealed class IndicatorCoordinator : IDisposable
             state,
             snapshot,
             _settings.CreditExpiryEnabled,
-            IndicatorPresentation.GetAvailableOverlayWidth(rect.Width));
+            IndicatorPresentation.GetAvailableOverlayWidth(rect.Width),
+            unavailableReason,
+            _settings.UsageWindow);
         if (layout == OverlayLayout.Hidden)
         {
             _overlay.Hide();
@@ -228,8 +288,11 @@ internal sealed class IndicatorCoordinator : IDisposable
 
     private void UpdatePlacement()
     {
-        Render(_snapshot is null ? IndicatorState.Loading : IndicatorState.Available, _snapshot);
+        Render(_lastState, _snapshot, _lastUnavailableReason);
     }
+
+    internal UsageSnapshot? Snapshot => _snapshot;
+    internal Task RefreshAsync(bool force = true) => _refreshRunner.RunAsync(cancellationToken => RefreshOnceAsync(force, cancellationToken));
 
     public void Dispose()
     {

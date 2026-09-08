@@ -280,6 +280,23 @@ foreach ($command in $requiredCommands) {
     }
 }
 
+if ($commandSource.IndexOf('"usage-window"', [StringComparison]::Ordinal) -lt 0) {
+    throw 'Managed command parser is missing command: usage-window'
+}
+$requiredUsageWindowCommands = @(
+    'usage-indicator usage-window auto',
+    'usage-indicator usage-window five-hour',
+    'usage-indicator usage-window weekly'
+)
+foreach ($usageWindowCommand in $requiredUsageWindowCommands) {
+    if ($commandSource.IndexOf($usageWindowCommand, [StringComparison]::Ordinal) -lt 0) {
+        throw "Managed command parser help is missing: $usageWindowCommand"
+    }
+    if ($readme.IndexOf($usageWindowCommand, [StringComparison]::Ordinal) -lt 0) {
+        throw "README is missing command: $usageWindowCommand"
+    }
+}
+
 foreach ($unsupportedPublicArgument in @(
     '--exit',
     '--install',

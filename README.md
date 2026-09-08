@@ -110,6 +110,7 @@ A successful fresh installation can legitimately report:
 ```text
 running: true
 indicator-enabled: true
+usage-window: auto
 credit-expiry: disabled
 startup: disabled
 ```
@@ -159,20 +160,24 @@ usage-indicator enable-startup    Register or update current-user startup
 usage-indicator disable-startup   Remove positively recognized owned tasks
 usage-indicator enable-credit-expiry   Show returned reset-credit expiry details
 usage-indicator disable-credit-expiry  Hide reset-credit expiry details
+usage-indicator usage-window auto      Show the most restrictive active limit window
+usage-indicator usage-window five-hour Show the 5-hour limit window
+usage-indicator usage-window weekly    Show the weekly limit window
 usage-indicator help              Show command help
 ```
 
 This installed `usage-indicator` command is the only public command interface.
 `start`, `stop`, `enable-startup`, `disable-startup`,
-`enable-credit-expiry`, and `disable-credit-expiry` are idempotent.
+`enable-credit-expiry`, `disable-credit-expiry`, and `usage-window` are idempotent.
 
 ## Status and exit codes
 
-`usage-indicator status` prints an exact, non-localized four-line record:
+`usage-indicator status` prints an exact, non-localized five-line record:
 
 ```text
 running: true|false
 indicator-enabled: true|false
+usage-window: auto|five-hour|weekly
 credit-expiry: enabled|disabled
 startup: enabled|disabled|unrecognized
 ```
@@ -181,7 +186,7 @@ startup: enabled|disabled|unrecognized
   application is stopped or startup is `unrecognized`.
 - `enable-startup` and `disable-startup` exit `2` when a foreign same-name
   scheduled task is preserved.
-- `enable-credit-expiry` and `disable-credit-expiry` exit `0` only after the
+- `enable-credit-expiry`, `disable-credit-expiry`, and `usage-window` exit `0` only after the
   setting is persisted and any running indicator acknowledges the live change.
   Persistence or live-application failures exit `1`.
 - Operational inspection, scheduler, settings, network, download, or update
@@ -369,7 +374,8 @@ The settings schema is:
   "Enabled": true,
   "HorizontalOffset": 0,
   "VerticalOffset": 6,
-  "CreditExpiryEnabled": false
+  "CreditExpiryEnabled": false,
+  "UsageWindow": "auto"
 }
 ```
 
@@ -377,7 +383,8 @@ Offsets are logical pixels from `-500` through `500`. Missing, malformed, or
 invalid canonical settings fall back to defaults. Valid settings from the
 historical `%LOCALAPPDATA%\CodexUsageIndicator\settings.json` location migrate
 atomically only when canonical settings do not already exist. Existing settings
-files without `CreditExpiryEnabled` remain valid and default it to `false`.
+files without `CreditExpiryEnabled` or `UsageWindow` remain valid and default
+them to `false` and `"auto"` respectively.
 
 ## Troubleshooting
 

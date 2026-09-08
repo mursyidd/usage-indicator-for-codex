@@ -1,3 +1,4 @@
+using UsageIndicatorForCodex.Core;
 using System.Diagnostics;
 using System.IO;
 using System.Windows;
@@ -61,6 +62,11 @@ public partial class App : System.Windows.Application
             case CommandLineAction.DisableCreditExpiry:
                 _ = SetCreditExpiryAndShutdownAsync(options.Action == CommandLineAction.EnableCreditExpiry);
                 return true;
+            case CommandLineAction.SetUsageWindowAuto:
+            case CommandLineAction.SetUsageWindowFiveHour:
+            case CommandLineAction.SetUsageWindowWeekly:
+                _ = SetUsageWindowAndShutdownAsync(GetUsageWindowPreference(options.Action));
+                return true;
             case CommandLineAction.EnableStartup:
                 RunStartupCommand(
                     StartupTaskManager.Install,
@@ -101,7 +107,8 @@ public partial class App : System.Windows.Application
                 !statusInstance.IsPrimary,
                 settings.Enabled,
                 settings.CreditExpiryEnabled,
-                StartupTaskManager.Inspect(GetExecutablePath()));
+                StartupTaskManager.Inspect(GetExecutablePath()),
+                settings.UsageWindow);
             CommandLineOutput.Show(snapshot.Format(), isError: false);
             Shutdown(snapshot.ExitCode);
         }
@@ -171,6 +178,15 @@ public partial class App : System.Windows.Application
                     return true;
                 case InstanceCommand.DisableCreditExpiry when coordinator is not null:
                     coordinator.SetCreditExpiryEnabled(false);
+                    return true;
+                case InstanceCommand.SetUsageWindowAuto when coordinator is not null:
+                    coordinator.SetUsageWindowPreference(UsageWindowPreference.Auto);
+                    return true;
+                case InstanceCommand.SetUsageWindowFiveHour when coordinator is not null:
+                    coordinator.SetUsageWindowPreference(UsageWindowPreference.FiveHour);
+                    return true;
+                case InstanceCommand.SetUsageWindowWeekly when coordinator is not null:
+                    coordinator.SetUsageWindowPreference(UsageWindowPreference.Weekly);
                     return true;
                 default:
                     return false;
@@ -259,6 +275,67 @@ public partial class App : System.Windows.Application
 
     internal static string GetCreditExpirySuccessMessage(bool enabled) =>
         enabled ? "Credit expiry enabled." : "Credit expiry disabled.";
+
+    private async Task SetUsageWindowAndShutdownAsync(UsageWindowPreference preference)
+    {
+        try
+        {
+            using var instance = SingleInstanceService.CreateForCurrentUser();
+            var succeeded = await ApplyUsageWindowSettingAsync(
+                preference,
+                new UserSettingsStore(),
+                instance);
+            if (!succeeded)
+            {
+                throw new InvalidOperationException("The running instance did not apply the setting.");
+            }
+
+            CommandLineOutput.Show(GetUsageWindowSuccessMessage(preference), isError: false);
+            Shutdown(0);
+        }
+        catch (Exception exception)
+        {
+            CommandLineOutput.Show(
+                $"Usage window could not be set. {exception.Message}",
+                isError: true);
+            Shutdown(1);
+        }
+    }
+
+    internal static async Task<bool> ApplyUsageWindowSettingAsync(
+        UsageWindowPreference preference,
+        UserSettingsStore settingsStore,
+        SingleInstanceService instance)
+    {
+        ArgumentNullException.ThrowIfNull(settingsStore);
+        ArgumentNullException.ThrowIfNull(instance);
+        if (instance.IsPrimary)
+        {
+            var settings = settingsStore.Load();
+            settingsStore.Save(settings with { UsageWindow = preference });
+            return true;
+        }
+
+        var command = GetUsageWindowInstanceCommand(preference);
+        return await SingleInstanceService.TrySendAsync(instance.PipeNames, command) == true;
+    }
+
+    private static UsageWindowPreference GetUsageWindowPreference(CommandLineAction action) => action switch
+    {
+        CommandLineAction.SetUsageWindowFiveHour => UsageWindowPreference.FiveHour,
+        CommandLineAction.SetUsageWindowWeekly => UsageWindowPreference.Weekly,
+        _ => UsageWindowPreference.Auto
+    };
+
+    private static InstanceCommand GetUsageWindowInstanceCommand(UsageWindowPreference preference) => preference switch
+    {
+        UsageWindowPreference.FiveHour => InstanceCommand.SetUsageWindowFiveHour,
+        UsageWindowPreference.Weekly => InstanceCommand.SetUsageWindowWeekly,
+        _ => InstanceCommand.SetUsageWindowAuto
+    };
+
+    internal static string GetUsageWindowSuccessMessage(UsageWindowPreference preference) =>
+        $"Usage window set to {UserSettingsStore.FormatUsageWindowPreference(preference)}.";
 
     private static async Task<bool> StopRunningInstanceAsync()
     {

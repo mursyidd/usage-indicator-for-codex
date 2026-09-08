@@ -9,6 +9,12 @@ public enum IndicatorState
     Unavailable
 }
 
+public enum UnavailableReason
+{
+    Provider,
+    Selection
+}
+
 public enum IndicatorTone
 {
     Neutral,
@@ -25,24 +31,78 @@ public enum OverlayLayout
     Full
 }
 
-public sealed record RateLimitWindow(int UsedPercent, DateTimeOffset ResetsAt);
+public enum RateLimitWindowKind
+{
+    FiveHour,
+    Weekly,
+    Unknown
+}
+
+public enum UsageWindowPreference
+{
+    Auto,
+    FiveHour,
+    Weekly
+}
+
+public sealed record RateLimitWindow(
+    int UsedPercent,
+    DateTimeOffset? ResetsAt,
+    int? WindowDurationMins = null,
+    string? LimitId = null)
+{
+    public RateLimitWindowKind Kind => WindowDurationMins switch
+    {
+        300 => RateLimitWindowKind.FiveHour,
+        10080 => RateLimitWindowKind.Weekly,
+        _ => RateLimitWindowKind.Unknown
+    };
+
+    public bool IsSelectable(DateTimeOffset now) =>
+        UsedPercent is >= 0 and <= 100
+        && ResetsAt is not null
+        && ResetsAt.Value > now;
+}
+
+public sealed record UsageReading(
+    string AccountFingerprint,
+    IReadOnlyList<RateLimitWindow> Windows,
+    DateTimeOffset? CreditExpiresAt = null);
 
 public sealed record UsageSnapshot(
     string AccountFingerprint,
     int RemainingPercent,
     DateTimeOffset ResetsAt,
-    DateTimeOffset? CreditExpiresAt = null);
+    DateTimeOffset? CreditExpiresAt = null,
+    RateLimitWindowKind WindowKind = RateLimitWindowKind.Unknown);
 
 public static class IndicatorPresentation
 {
     private const double ReservedTitleBarWidth = 480;
 
-    public static UsageSnapshot SelectMostRestrictive(
+    public static UsageSnapshot? SelectSnapshot(
+        UsageReading reading,
+        UsageWindowPreference preference,
+        DateTimeOffset? now = null)
+    {
+        ArgumentNullException.ThrowIfNull(reading);
+        return SelectSnapshot(
+            reading.AccountFingerprint,
+            reading.Windows,
+            preference,
+            reading.CreditExpiresAt,
+            now);
+    }
+
+    public static UsageSnapshot? SelectSnapshot(
         string accountFingerprint,
         IEnumerable<RateLimitWindow> windows,
-        DateTimeOffset? creditExpiresAt = null)
+        UsageWindowPreference preference,
+        DateTimeOffset? creditExpiresAt = null,
+        DateTimeOffset? now = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(accountFingerprint);
+        ArgumentNullException.ThrowIfNull(windows);
 
         var candidates = windows.ToList();
         if (candidates.Any(window => window.UsedPercent is < 0 or > 100))
@@ -50,18 +110,47 @@ public static class IndicatorPresentation
             throw new InvalidOperationException("A rate-limit percentage is outside the supported range.");
         }
 
-        var selected = candidates
-            .Where(window => window.ResetsAt > DateTimeOffset.UtcNow)
-            .OrderByDescending(window => window.UsedPercent)
-            .ThenBy(window => window.ResetsAt)
-            .FirstOrDefault();
+        var currentTime = now ?? DateTimeOffset.UtcNow;
+        var selectable = candidates.Where(window => window.IsSelectable(currentTime)).ToList();
 
-        if (selected is null)
+        RateLimitWindow? selected = preference switch
         {
-            throw new InvalidOperationException("No active rate-limit windows were available.");
+            UsageWindowPreference.FiveHour => selectable
+                .Where(window => window.Kind == RateLimitWindowKind.FiveHour)
+                .OrderByDescending(window => window.UsedPercent)
+                .ThenBy(window => window.ResetsAt)
+                .FirstOrDefault(),
+            UsageWindowPreference.Weekly => selectable
+                .Where(window => window.Kind == RateLimitWindowKind.Weekly)
+                .OrderByDescending(window => window.UsedPercent)
+                .ThenBy(window => window.ResetsAt)
+                .FirstOrDefault(),
+            _ => selectable
+                .OrderByDescending(window => window.UsedPercent)
+                .ThenBy(window => window.ResetsAt)
+                .FirstOrDefault()
+        };
+
+        if (selected is null || selected.ResetsAt is null)
+        {
+            return null;
         }
 
-        return new UsageSnapshot(accountFingerprint, 100 - selected.UsedPercent, selected.ResetsAt, creditExpiresAt);
+        return new UsageSnapshot(
+            accountFingerprint,
+            100 - selected.UsedPercent,
+            selected.ResetsAt.Value,
+            creditExpiresAt,
+            selected.Kind);
+    }
+
+    public static UsageSnapshot SelectMostRestrictive(
+        string accountFingerprint,
+        IEnumerable<RateLimitWindow> windows,
+        DateTimeOffset? creditExpiresAt = null)
+    {
+        return SelectSnapshot(accountFingerprint, windows, UsageWindowPreference.Auto, creditExpiresAt)
+            ?? throw new InvalidOperationException("No active rate-limit windows were available.");
     }
 
     public static IndicatorTone GetTone(int remainingPercent) => remainingPercent switch
@@ -71,17 +160,51 @@ public static class IndicatorPresentation
         _ => IndicatorTone.Red
     };
 
-    public static string FormatUsageLabel(IndicatorState state, UsageSnapshot? snapshot, OverlayLayout layout)
+    public static string FormatUsageLabel(
+        IndicatorState state,
+        UsageSnapshot? snapshot,
+        OverlayLayout layout,
+        UnavailableReason unavailableReason = UnavailableReason.Provider,
+        UsageWindowPreference preference = UsageWindowPreference.Auto)
     {
         if (state == IndicatorState.Available && snapshot is not null)
         {
+            var prefix = snapshot.WindowKind switch
+            {
+                RateLimitWindowKind.FiveHour => "5h",
+                RateLimitWindowKind.Weekly => "Weekly",
+                _ => "Usage"
+            };
+
             return layout == OverlayLayout.Compact
-                ? $"Usage {snapshot.RemainingPercent}%"
-                : $"Usage {snapshot.RemainingPercent}% left";
+                ? $"{prefix} {snapshot.RemainingPercent}%"
+                : $"{prefix} {snapshot.RemainingPercent}% left";
         }
 
-        return state == IndicatorState.Unavailable ? "Usage unavailable" : "Usage —";
+        if (state == IndicatorState.Unavailable)
+        {
+            if (unavailableReason == UnavailableReason.Selection)
+            {
+                return preference switch
+                {
+                    UsageWindowPreference.FiveHour => "5h unavailable",
+                    UsageWindowPreference.Weekly => "Weekly unavailable",
+                    _ => "Usage unavailable"
+                };
+            }
+
+            return "Usage unavailable";
+        }
+
+        return "Usage \u2014";
     }
+
+    public static string FormatUsageLabel(
+        IndicatorState state,
+        UsageSnapshot? snapshot,
+        OverlayLayout layout,
+        UsageWindowPreference preference) =>
+        FormatUsageLabel(state, snapshot, layout, UnavailableReason.Provider, preference);
 
     public static OverlayLayout SelectLayout(double codexWindowWidth)
     {

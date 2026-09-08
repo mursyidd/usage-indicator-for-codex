@@ -28,7 +28,8 @@ if (args.Contains("--probe", StringComparer.OrdinalIgnoreCase))
 {
     try
     {
-        var snapshot = await new CodexCliAppServerReader().ReadAsync(CancellationToken.None);
+        var reading = await new CodexCliAppServerReader().ReadAsync(CancellationToken.None);
+        var snapshot = IndicatorPresentation.SelectMostRestrictive(reading.AccountFingerprint, reading.Windows, reading.CreditExpiresAt);
         if (string.IsNullOrWhiteSpace(snapshot.AccountFingerprint) || snapshot.ResetsAt <= DateTimeOffset.UtcNow || snapshot.RemainingPercent is < 0 or > 100)
         {
             throw new InvalidOperationException("The app-server response did not satisfy the account-scoped usage contract.");
@@ -184,7 +185,16 @@ var checks = new (string Name, Action Run)[]
     ("uninstalls canonical and recognized legacy startup tasks", UninstallsCanonicalAndRecognizedLegacyStartupTasks),
     ("preserves an unrecognized legacy startup task during uninstall", PreservesUnrecognizedLegacyStartupTaskDuringUninstall),
     ("treats missing startup tasks as non-fatal", TreatsMissingStartupTasksAsNonFatal),
-    ("does not mask startup-task removal failures", DoesNotMaskStartupTaskRemovalFailures)
+    ("does not mask startup-task removal failures", DoesNotMaskStartupTaskRemovalFailures),
+    ("selects usage window according to preference", SelectsUsageWindowAccordingToPreference),
+    ("formats usage labels for 5h and weekly windows and selection unavailable", FormatsUsageLabelsForFiveHourAndWeekly),
+    ("parses window durations and isolates codex rate limit bucket", ParsesWindowDurationsAndIsolatesCodexBucket),
+    ("loads and persists usage window preference in user settings", LoadsAndPersistsUsageWindowPreference),
+    ("parses usage window command line arguments", ParsesUsageWindowCommandLineArguments),
+    ("applies usage window commands to stopped and running instances", AppliesUsageWindowCommands),
+    ("re-renders usage window preference from cached reading without provider refresh", ReRendersUsageWindowPreferenceWithoutRefresh),
+    ("distinguishes provider failure from selection unavailable", DistinguishesProviderFailureFromSelectionUnavailable),
+    ("stale cache does not resurrect after provider failure", StaleCacheDoesNotResurrectAfterProviderFailure)
 };
 
 var failures = new List<string>();
@@ -321,7 +331,7 @@ static void SizesFullOverlayToContent()
         }
         catch (Exception exception)
         {
-            failure = exception;
+            failure = new Exception($"{exception.Message} AT {exception.StackTrace}");
         }
     });
     thread.SetApartmentState(ApartmentState.STA);
@@ -330,7 +340,7 @@ static void SizesFullOverlayToContent()
 
     if (failure is not null)
     {
-        throw failure;
+        throw new InvalidOperationException("CAUGHT_IN_THREAD: " + failure.ToString());
     }
 }
 
@@ -590,6 +600,9 @@ static void ParsesApplicationCommandsStrictly()
           usage-indicator disable-startup
           usage-indicator enable-credit-expiry
           usage-indicator disable-credit-expiry
+          usage-indicator usage-window auto
+          usage-indicator usage-window five-hour
+          usage-indicator usage-window weekly
           usage-indicator help
 
         Keyboard shortcut:
@@ -1797,10 +1810,11 @@ static void FallsThroughUnlaunchableAutomaticExe()
         var shimPath = CreateFakeServerShim(directory);
         File.WriteAllText(exePath, "not an executable");
 
-        var snapshot = new CodexCliAppServerReader(new[] { exePath, shimPath }, false, null, TimeSpan.FromSeconds(5))
+        var reading = new CodexCliAppServerReader(new[] { exePath, shimPath }, false, null, TimeSpan.FromSeconds(5))
             .ReadAsync(CancellationToken.None)
             .GetAwaiter()
             .GetResult();
+        var snapshot = IndicatorPresentation.SelectMostRestrictive(reading.AccountFingerprint, reading.Windows, reading.CreditExpiresAt);
 
         AssertEqual(18, snapshot.RemainingPercent);
     });
@@ -1866,10 +1880,11 @@ static void RunsSpacedCmdLauncher()
     {
         var shimPath = CreateFakeServerShim(directory);
 
-        var snapshot = new CodexCliAppServerReader(shimPath, null, TimeSpan.FromSeconds(5))
+        var reading = new CodexCliAppServerReader(shimPath, null, TimeSpan.FromSeconds(5))
             .ReadAsync(CancellationToken.None)
             .GetAwaiter()
             .GetResult();
+        var snapshot = IndicatorPresentation.SelectMostRestrictive(reading.AccountFingerprint, reading.Windows, reading.CreditExpiresAt);
 
         AssertEqual(18, snapshot.RemainingPercent);
         AssertEqual(DateTimeOffset.FromUnixTimeSeconds(2_000_000_000), snapshot.ResetsAt);
@@ -2041,6 +2056,7 @@ static void FormatsCompleteApplicationStatus()
             Environment.NewLine,
             "running: true",
             "indicator-enabled: false",
+            "usage-window: auto",
             "credit-expiry: enabled",
             "startup: enabled"),
         running.Format());
@@ -2056,6 +2072,7 @@ static void FormatsCompleteApplicationStatus()
             Environment.NewLine,
             "running: false",
             "indicator-enabled: true",
+            "usage-window: auto",
             "credit-expiry: disabled",
             "startup: unrecognized"),
         stopped.Format());
@@ -2859,6 +2876,654 @@ static async Task AssertThrowsAsync<TException>(Func<Task> action) where TExcept
     throw new InvalidOperationException($"Expected {typeof(TException).Name}.");
 }
 
+static void SelectsUsageWindowAccordingToPreference()
+{
+    var now = DateTimeOffset.UtcNow;
+    var fiveHourWindow = new RateLimitWindow(35, now.AddHours(3), 300);
+    var weeklyWindow = new RateLimitWindow(82, now.AddDays(5), 10080);
+    var unknownWindow = new RateLimitWindow(95, now.AddHours(1));
+    var expiredFiveHour = new RateLimitWindow(90, now.AddHours(-1), 300);
+    var noResetWindow = new RateLimitWindow(10, null, 300);
+
+    // 1. Auto selects most restrictive active window (highest UsedPercent)
+    var autoSnapshot = IndicatorPresentation.SelectSnapshot(
+        "account",
+        new[] { fiveHourWindow, weeklyWindow },
+        UsageWindowPreference.Auto,
+        now: now);
+    AssertEqual(18, autoSnapshot!.RemainingPercent);
+    AssertEqual(RateLimitWindowKind.Weekly, autoSnapshot.WindowKind);
+
+    // 2. Explicit FiveHour selects FiveHour window
+    var fiveHourSnapshot = IndicatorPresentation.SelectSnapshot(
+        "account",
+        new[] { fiveHourWindow, weeklyWindow },
+        UsageWindowPreference.FiveHour,
+        now: now);
+    AssertEqual(65, fiveHourSnapshot!.RemainingPercent);
+    AssertEqual(RateLimitWindowKind.FiveHour, fiveHourSnapshot.WindowKind);
+
+    // 3. Explicit Weekly selects Weekly window
+    var weeklySnapshot = IndicatorPresentation.SelectSnapshot(
+        "account",
+        new[] { fiveHourWindow, weeklyWindow },
+        UsageWindowPreference.Weekly,
+        now: now);
+    AssertEqual(18, weeklySnapshot!.RemainingPercent);
+    AssertEqual(RateLimitWindowKind.Weekly, weeklySnapshot.WindowKind);
+
+    // 4. Explicit FiveHour absent returns null (selection unavailable)
+    var missingFiveHour = IndicatorPresentation.SelectSnapshot(
+        "account",
+        new[] { weeklyWindow },
+        UsageWindowPreference.FiveHour,
+        now: now);
+    AssertEqual(true, missingFiveHour is null);
+
+    // 5. Explicit Weekly absent returns null (selection unavailable)
+    var missingWeekly = IndicatorPresentation.SelectSnapshot(
+        "account",
+        new[] { fiveHourWindow },
+        UsageWindowPreference.Weekly,
+        now: now);
+    AssertEqual(true, missingWeekly is null);
+
+    // 6. Unknown duration participate in Auto, but not in explicit 5h or weekly
+    var onlyUnknown = IndicatorPresentation.SelectSnapshot(
+        "account",
+        new[] { unknownWindow },
+        UsageWindowPreference.Auto,
+        now: now);
+    AssertEqual(5, onlyUnknown!.RemainingPercent);
+    AssertEqual(RateLimitWindowKind.Unknown, onlyUnknown.WindowKind);
+    AssertEqual(true, IndicatorPresentation.SelectSnapshot("account", new[] { unknownWindow }, UsageWindowPreference.FiveHour, now: now) is null);
+    AssertEqual(true, IndicatorPresentation.SelectSnapshot("account", new[] { unknownWindow }, UsageWindowPreference.Weekly, now: now) is null);
+
+    // 7. Expired 5-hour is not selectable
+    var expiredTest = IndicatorPresentation.SelectSnapshot(
+        "account",
+        new[] { expiredFiveHour, weeklyWindow },
+        UsageWindowPreference.FiveHour,
+        now: now);
+    AssertEqual(true, expiredTest is null);
+
+    // 8. Window with null reset time is ignored
+    var nullResetTest = IndicatorPresentation.SelectSnapshot(
+        "account",
+        new[] { noResetWindow, weeklyWindow },
+        UsageWindowPreference.FiveHour,
+        now: now);
+    AssertEqual(true, nullResetTest is null);
+}
+
+static void FormatsUsageLabelsForFiveHourAndWeekly()
+{
+    var now = DateTimeOffset.UtcNow.AddHours(2);
+    var snap5h = new UsageSnapshot("acc", 72, now, WindowKind: RateLimitWindowKind.FiveHour);
+    var snapWeekly = new UsageSnapshot("acc", 64, now, WindowKind: RateLimitWindowKind.Weekly);
+    var snapUnknown = new UsageSnapshot("acc", 50, now, WindowKind: RateLimitWindowKind.Unknown);
+
+    // 5h
+    AssertEqual("5h 72% left", IndicatorPresentation.FormatUsageLabel(IndicatorState.Available, snap5h, OverlayLayout.Full));
+    AssertEqual("5h 72% left", IndicatorPresentation.FormatUsageLabel(IndicatorState.Available, snap5h, OverlayLayout.Narrow));
+    AssertEqual("5h 72%", IndicatorPresentation.FormatUsageLabel(IndicatorState.Available, snap5h, OverlayLayout.Compact));
+
+    // Weekly
+    AssertEqual("Weekly 64% left", IndicatorPresentation.FormatUsageLabel(IndicatorState.Available, snapWeekly, OverlayLayout.Full));
+    AssertEqual("Weekly 64% left", IndicatorPresentation.FormatUsageLabel(IndicatorState.Available, snapWeekly, OverlayLayout.Narrow));
+    AssertEqual("Weekly 64%", IndicatorPresentation.FormatUsageLabel(IndicatorState.Available, snapWeekly, OverlayLayout.Compact));
+
+    // Unknown
+    AssertEqual("Usage 50% left", IndicatorPresentation.FormatUsageLabel(IndicatorState.Available, snapUnknown, OverlayLayout.Full));
+    AssertEqual("Usage 50%", IndicatorPresentation.FormatUsageLabel(IndicatorState.Available, snapUnknown, OverlayLayout.Compact));
+
+    // Provider failure: always "Usage unavailable"
+    AssertEqual("Usage unavailable", IndicatorPresentation.FormatUsageLabel(IndicatorState.Unavailable, null, OverlayLayout.Full, UnavailableReason.Provider, UsageWindowPreference.FiveHour));
+    AssertEqual("Usage unavailable", IndicatorPresentation.FormatUsageLabel(IndicatorState.Unavailable, null, OverlayLayout.Full, UnavailableReason.Provider, UsageWindowPreference.Weekly));
+    AssertEqual("Usage unavailable", IndicatorPresentation.FormatUsageLabel(IndicatorState.Unavailable, null, OverlayLayout.Full, UnavailableReason.Provider, UsageWindowPreference.Auto));
+    AssertEqual("Usage unavailable", IndicatorPresentation.FormatUsageLabel(IndicatorState.Unavailable, null, OverlayLayout.Full, UsageWindowPreference.FiveHour));
+    AssertEqual("Usage unavailable", IndicatorPresentation.FormatUsageLabel(IndicatorState.Unavailable, null, OverlayLayout.Full, UsageWindowPreference.Weekly));
+
+    // Selection unavailable: window-specific label
+    AssertEqual("5h unavailable", IndicatorPresentation.FormatUsageLabel(IndicatorState.Unavailable, null, OverlayLayout.Full, UnavailableReason.Selection, UsageWindowPreference.FiveHour));
+    AssertEqual("Weekly unavailable", IndicatorPresentation.FormatUsageLabel(IndicatorState.Unavailable, null, OverlayLayout.Full, UnavailableReason.Selection, UsageWindowPreference.Weekly));
+    AssertEqual("Usage unavailable", IndicatorPresentation.FormatUsageLabel(IndicatorState.Unavailable, null, OverlayLayout.Full, UnavailableReason.Selection, UsageWindowPreference.Auto));
+}
+
+static void ParsesWindowDurationsAndIsolatesCodexBucket()
+{
+    var now = DateTimeOffset.UtcNow;
+    var primaryReset = now.AddHours(2).ToUnixTimeSeconds();
+    var secondaryReset = now.AddDays(5).ToUnixTimeSeconds();
+
+    // A. Unrelated single bucket only: must NOT select it as Codex
+    var jsonA = "{\"rateLimitsByLimitId\": {\"dall-e\": {\"limitId\": \"dall-e\", \"primary\": {\"usedPercent\": 99, \"windowDurationMins\": 300, \"resetsAt\": " + primaryReset + "}}}}";
+    using var docA = JsonDocument.Parse(jsonA);
+    AssertThrows<InvalidOperationException>(() => AppServerResponses.ExtractRateLimitWindows(docA.RootElement));
+
+    // B. Valid top-level Codex + unrelated single by-limit bucket: uses top-level Codex rateLimits
+    var jsonB = "{\"rateLimits\": {\"limitId\": \"codex\", \"primary\": {\"usedPercent\": 42, \"windowDurationMins\": 300, \"resetsAt\": " + primaryReset + "}}, \"rateLimitsByLimitId\": {\"dall-e\": {\"limitId\": \"dall-e\", \"primary\": {\"usedPercent\": 99, \"windowDurationMins\": 300, \"resetsAt\": " + primaryReset + "}}}}";
+    using var docB = JsonDocument.Parse(jsonB);
+    var windowsB = AppServerResponses.ExtractRateLimitWindows(docB.RootElement);
+    AssertEqual(1, windowsB.Count);
+    AssertEqual(42, windowsB[0].UsedPercent);
+    AssertEqual(RateLimitWindowKind.FiveHour, windowsB[0].Kind);
+
+    // C. Exact "codex" key + unrelated buckets: uses codex bucket
+    var jsonC = "{\"rateLimitsByLimitId\": {\"dall-e\": {\"limitId\": \"dall-e\", \"primary\": {\"usedPercent\": 99, \"windowDurationMins\": 300, \"resetsAt\": " + primaryReset + "}}, \"codex\": {\"limitId\": \"codex\", \"primary\": {\"usedPercent\": 35, \"windowDurationMins\": 300, \"resetsAt\": " + primaryReset + "}, \"secondary\": {\"usedPercent\": 82, \"windowDurationMins\": 10080, \"resetsAt\": " + secondaryReset + "}}}}";
+    using var docC = JsonDocument.Parse(jsonC);
+    var windowsC = AppServerResponses.ExtractRateLimitWindows(docC.RootElement);
+    AssertEqual(2, windowsC.Count);
+    AssertEqual(35, windowsC[0].UsedPercent);
+    AssertEqual(RateLimitWindowKind.FiveHour, windowsC[0].Kind);
+    AssertEqual(82, windowsC[1].UsedPercent);
+    AssertEqual(RateLimitWindowKind.Weekly, windowsC[1].Kind);
+
+    // D. limitId: "codex" under a differently named key: uses that Codex bucket
+    var jsonD = "{\"rateLimitsByLimitId\": {\"dall-e\": {\"limitId\": \"dall-e\", \"primary\": {\"usedPercent\": 99, \"windowDurationMins\": 300, \"resetsAt\": " + primaryReset + "}}, \"custom-lane\": {\"limitId\": \"codex\", \"primary\": {\"usedPercent\": 25, \"windowDurationMins\": 300, \"resetsAt\": " + primaryReset + "}}}}";
+    using var docD = JsonDocument.Parse(jsonD);
+    var windowsD = AppServerResponses.ExtractRateLimitWindows(docD.RootElement);
+    AssertEqual(1, windowsD.Count);
+    AssertEqual(25, windowsD[0].UsedPercent);
+    AssertEqual(RateLimitWindowKind.FiveHour, windowsD[0].Kind);
+
+    // E. Multiple unrelated buckets, no Codex/top-level fallback: safe parsing failure
+    var jsonE = "{\"rateLimitsByLimitId\": {\"dall-e\": {\"limitId\": \"dall-e\", \"primary\": {\"usedPercent\": 99, \"windowDurationMins\": 300, \"resetsAt\": " + primaryReset + "}}, \"search\": {\"limitId\": \"search\", \"primary\": {\"usedPercent\": 50, \"windowDurationMins\": 1440, \"resetsAt\": " + primaryReset + "}}}}";
+    using var docE = JsonDocument.Parse(jsonE);
+    AssertThrows<InvalidOperationException>(() => AppServerResponses.ExtractRateLimitWindows(docE.RootElement));
+
+    // F. Swapped primary and secondary: must remain duration-driven
+    var jsonF = "{\"rateLimits\": {\"primary\": {\"usedPercent\": 82, \"windowDurationMins\": 10080, \"resetsAt\": " + secondaryReset + "}, \"secondary\": {\"usedPercent\": 35, \"windowDurationMins\": 300, \"resetsAt\": " + primaryReset + "}}}";
+    using var docF = JsonDocument.Parse(jsonF);
+    var windowsF = AppServerResponses.ExtractRateLimitWindows(docF.RootElement);
+    AssertEqual(RateLimitWindowKind.Weekly, windowsF[0].Kind);
+    AssertEqual(RateLimitWindowKind.FiveHour, windowsF[1].Kind);
+
+    // G. Foreign top-level ID must fail closed
+    var jsonG = "{\"rateLimits\": {\"limitId\": \"dall-e\"}, \"rateLimitsByLimitId\": {\"dall-e\": {\"limitId\": \"dall-e\", \"primary\": {\"usedPercent\": 90, \"windowDurationMins\": 300, \"resetsAt\": " + primaryReset + "}}}}";
+    using var docG = JsonDocument.Parse(jsonG);
+    AssertThrows<InvalidOperationException>(() => AppServerResponses.ExtractRateLimitWindows(docG.RootElement));
+
+    // H. Genuine Codex bucket still wins over foreign top-level ID
+    var jsonH = "{\"rateLimits\": {\"limitId\": \"dall-e\"}, \"rateLimitsByLimitId\": {\"dall-e\": {\"limitId\": \"dall-e\", \"primary\": {\"usedPercent\": 90, \"windowDurationMins\": 300, \"resetsAt\": " + primaryReset + "}}, \"codex\": {\"limitId\": \"codex\", \"primary\": {\"usedPercent\": 35, \"windowDurationMins\": 300, \"resetsAt\": " + primaryReset + "}}}}";
+    using var docH = JsonDocument.Parse(jsonH);
+    var windowsH = AppServerResponses.ExtractRateLimitWindows(docH.RootElement);
+    AssertEqual(1, windowsH.Count);
+    AssertEqual(35, windowsH[0].UsedPercent);
+    AssertEqual(RateLimitWindowKind.FiveHour, windowsH[0].Kind);
+
+    // I. Contradictory "codex" key and foreign embedded limitId must fail closed
+    var jsonI = "{\"rateLimitsByLimitId\": {\"codex\": {\"limitId\": \"dall-e\", \"primary\": {\"usedPercent\": 90, \"windowDurationMins\": 300, \"resetsAt\": " + primaryReset + "}}}}";
+    using var docI = JsonDocument.Parse(jsonI);
+    AssertThrows<InvalidOperationException>(() => AppServerResponses.ExtractRateLimitWindows(docI.RootElement));
+
+    // J. Contradictory keyed bucket is skipped in favor of a later embedded Codex bucket
+    var jsonJ = "{\"rateLimitsByLimitId\": {\"codex\": {\"limitId\": \"dall-e\", \"primary\": {\"usedPercent\": 90, \"windowDurationMins\": 300, \"resetsAt\": " + primaryReset + "}}, \"real-codex\": {\"limitId\": \"codex\", \"primary\": {\"usedPercent\": 35, \"windowDurationMins\": 300, \"resetsAt\": " + primaryReset + "}}}}";
+    using var docJ = JsonDocument.Parse(jsonJ);
+    var windowsJ = AppServerResponses.ExtractRateLimitWindows(docJ.RootElement);
+    AssertEqual(1, windowsJ.Count);
+    AssertEqual(35, windowsJ[0].UsedPercent);
+    AssertEqual((int?)300, windowsJ[0].WindowDurationMins);
+    AssertEqual(RateLimitWindowKind.FiveHour, windowsJ[0].Kind);
+
+    // K. Keyed Codex bucket without an embedded limitId is accepted
+    var jsonK = "{\"rateLimitsByLimitId\": {\"codex\": {\"primary\": {\"usedPercent\": 40, \"windowDurationMins\": 300, \"resetsAt\": " + primaryReset + "}}}}";
+    using var docK = JsonDocument.Parse(jsonK);
+    var windowsK = AppServerResponses.ExtractRateLimitWindows(docK.RootElement);
+    AssertEqual(1, windowsK.Count);
+    AssertEqual(40, windowsK[0].UsedPercent);
+    AssertEqual((int?)300, windowsK[0].WindowDurationMins);
+    AssertEqual(RateLimitWindowKind.FiveHour, windowsK[0].Kind);
+
+    // L. Malformed numeric embedded limitId must fail closed
+    var jsonL = "{\"rateLimitsByLimitId\": {\"codex\": {\"limitId\": 123, \"primary\": {\"usedPercent\": 40, \"windowDurationMins\": 300, \"resetsAt\": " + primaryReset + "}}}}";
+    using var docL = JsonDocument.Parse(jsonL);
+    AssertThrows<InvalidOperationException>(() => AppServerResponses.ExtractRateLimitWindows(docL.RootElement));
+
+    // Null duration & unknown duration & nullable reset
+    var jsonFlexible = "{\"rateLimits\": {\"primary\": {\"usedPercent\": 10, \"windowDurationMins\": null, \"resetsAt\": " + primaryReset + "}, \"secondary\": {\"usedPercent\": 20, \"windowDurationMins\": 1440, \"resetsAt\": null}}}";
+    using var flexDoc = JsonDocument.Parse(jsonFlexible);
+    var flexWindows = AppServerResponses.ExtractRateLimitWindows(flexDoc.RootElement);
+    AssertEqual(RateLimitWindowKind.Unknown, flexWindows[0].Kind);
+    AssertEqual(true, flexWindows[0].IsSelectable(now));
+    AssertEqual(RateLimitWindowKind.Unknown, flexWindows[1].Kind);
+    AssertEqual(false, flexWindows[1].IsSelectable(now));
+}
+
+static void LoadsAndPersistsUsageWindowPreference()
+{
+    WithTemporaryDirectory("UserSettings-UsageWindow", directory =>
+    {
+        var path = Path.Combine(directory, "settings.json");
+
+        // Missing file -> defaults to Auto
+        var store = new UserSettingsStore(path);
+        AssertEqual(UsageWindowPreference.Auto, store.Load().UsageWindow);
+
+        // Explicit five-hour
+        File.WriteAllText(path, "{\"Enabled\":true,\"HorizontalOffset\":0,\"VerticalOffset\":6,\"CreditExpiryEnabled\":false,\"UsageWindow\":\"five-hour\"}");
+        AssertEqual(UsageWindowPreference.FiveHour, store.Load().UsageWindow);
+
+        // Explicit weekly
+        File.WriteAllText(path, "{\"Enabled\":true,\"HorizontalOffset\":0,\"VerticalOffset\":6,\"CreditExpiryEnabled\":false,\"UsageWindow\":\"weekly\"}");
+        AssertEqual(UsageWindowPreference.Weekly, store.Load().UsageWindow);
+
+        // Malformed recognized values fall back to default Auto
+        File.WriteAllText(path, "{\"Enabled\":true,\"HorizontalOffset\":0,\"VerticalOffset\":6,\"CreditExpiryEnabled\":false,\"UsageWindow\":\"unrecognized\"}");
+        AssertEqual(UsageWindowPreference.Auto, store.Load().UsageWindow);
+
+        // Persist round-trips
+        store.Save(new UserSettings(true, 0, 6, false, UsageWindowPreference.FiveHour));
+        AssertEqual(UsageWindowPreference.FiveHour, store.Load().UsageWindow);
+        var json = File.ReadAllText(path);
+        AssertEqual(true, json.Contains("\"UsageWindow\": \"five-hour\"", StringComparison.Ordinal));
+
+        store.Save(new UserSettings(true, 0, 6, false, UsageWindowPreference.Weekly));
+        AssertEqual(UsageWindowPreference.Weekly, store.Load().UsageWindow);
+
+        store.Save(new UserSettings(true, 0, 6, false, UsageWindowPreference.Auto));
+        AssertEqual(UsageWindowPreference.Auto, store.Load().UsageWindow);
+    });
+}
+
+static void ParsesUsageWindowCommandLineArguments()
+{
+    var auto = CommandLineOptions.Parse(new[] { "usage-window", "auto" });
+    AssertEqual(CommandLineAction.SetUsageWindowAuto, auto.Action);
+    AssertEqual(0, auto.ExitCode);
+
+    var fiveHour = CommandLineOptions.Parse(new[] { "usage-window", "five-hour" });
+    AssertEqual(CommandLineAction.SetUsageWindowFiveHour, fiveHour.Action);
+    AssertEqual(0, fiveHour.ExitCode);
+
+    var weekly = CommandLineOptions.Parse(new[] { "usage-window", "weekly" });
+    AssertEqual(CommandLineAction.SetUsageWindowWeekly, weekly.Action);
+    AssertEqual(0, weekly.ExitCode);
+
+    var missingMode = CommandLineOptions.Parse(new[] { "usage-window" });
+    AssertEqual(CommandLineAction.Invalid, missingMode.Action);
+    AssertEqual(2, missingMode.ExitCode);
+    AssertEqual(true, missingMode.Message.Contains("Usage window command requires a mode", StringComparison.Ordinal));
+
+    var invalidMode = CommandLineOptions.Parse(new[] { "usage-window", "something-else" });
+    AssertEqual(CommandLineAction.Invalid, invalidMode.Action);
+    AssertEqual(2, invalidMode.ExitCode);
+    AssertEqual(true, invalidMode.Message.Contains("Unknown usage-window mode", StringComparison.Ordinal));
+}
+
+static void AppliesUsageWindowCommands()
+{
+    WithTemporaryDirectory("AppliesUsageWindowCommands", directory =>
+    {
+        var stoppedIdentity = $"S-1-5-21-{Guid.NewGuid():N}";
+        using var stopped = new SingleInstanceService(stoppedIdentity);
+        var stoppedStore = new UserSettingsStore(Path.Combine(directory, "stopped", "settings.json"));
+
+        AssertEqual(true, App.ApplyUsageWindowSettingAsync(UsageWindowPreference.FiveHour, stoppedStore, stopped).GetAwaiter().GetResult());
+        AssertEqual(UsageWindowPreference.FiveHour, stoppedStore.Load().UsageWindow);
+
+        AssertEqual(true, App.ApplyUsageWindowSettingAsync(UsageWindowPreference.Weekly, stoppedStore, stopped).GetAwaiter().GetResult());
+        AssertEqual(UsageWindowPreference.Weekly, stoppedStore.Load().UsageWindow);
+
+        AssertEqual(true, App.ApplyUsageWindowSettingAsync(UsageWindowPreference.Auto, stoppedStore, stopped).GetAwaiter().GetResult());
+        AssertEqual(UsageWindowPreference.Auto, stoppedStore.Load().UsageWindow);
+
+        var runningIdentity = $"S-1-5-21-{Guid.NewGuid():N}";
+        using var primary = new SingleInstanceService(runningIdentity);
+        var runningStore = new UserSettingsStore(Path.Combine(directory, "running", "settings.json"));
+        primary.Start((command, _) =>
+        {
+            var pref = command switch
+            {
+                InstanceCommand.SetUsageWindowFiveHour => UsageWindowPreference.FiveHour,
+                InstanceCommand.SetUsageWindowWeekly => UsageWindowPreference.Weekly,
+                _ => UsageWindowPreference.Auto
+            };
+            runningStore.Save(runningStore.Load() with { UsageWindow = pref });
+            return Task.FromResult(
+                command is InstanceCommand.SetUsageWindowAuto or InstanceCommand.SetUsageWindowFiveHour or InstanceCommand.SetUsageWindowWeekly);
+        });
+
+        SingleInstanceService? secondary = null;
+        var secondaryThread = new Thread(() => secondary = new SingleInstanceService(runningIdentity));
+        secondaryThread.Start();
+        secondaryThread.Join();
+        using var runningClient = secondary
+            ?? throw new InvalidOperationException("The running-instance client was not created.");
+
+        var callerStorePath = Path.Combine(directory, "caller", "settings.json");
+        var callerStore = new UserSettingsStore(callerStorePath);
+
+        AssertEqual(true, App.ApplyUsageWindowSettingAsync(UsageWindowPreference.FiveHour, callerStore, runningClient).GetAwaiter().GetResult());
+        AssertEqual(UsageWindowPreference.FiveHour, runningStore.Load().UsageWindow);
+        AssertEqual(false, File.Exists(callerStorePath));
+    });
+}
+
+static void ReRendersUsageWindowPreferenceWithoutRefresh()
+{
+    Exception? failure = null;
+    var thread = new Thread(() =>
+    {
+        try
+        {
+            WithTemporarySettingsFile(path =>
+            {
+                var store = new UserSettingsStore(path);
+                store.Save(UserSettings.Default with { UsageWindow = UsageWindowPreference.FiveHour });
+                var provider = new CountingUsageProvider();
+                var overlay = new UsageOverlayWindow();
+                var dummyWindow = new UsageOverlayWindow();
+                var dummyHandle = new System.Windows.Interop.WindowInteropHelper(dummyWindow).EnsureHandle();
+                NativeMethods.SetWindowPos(dummyHandle, IntPtr.Zero, 0, 0, 1200, 800, 0);
+
+                using var coordinator = new IndicatorCoordinator(
+                    new CodexWindowTracker(),
+                    provider,
+                    overlay,
+                    store);
+
+                typeof(IndicatorCoordinator)
+                    .GetField("_activeCodexWindow", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .SetValue(coordinator, dummyHandle);
+
+                coordinator.RefreshAsync(force: true).GetAwaiter().GetResult();
+
+                // 1. Initial preference (FiveHour) selects one real snapshot
+                AssertEqual(1, provider.ReadCount);
+                AssertEqual(UsageWindowPreference.FiveHour, store.Load().UsageWindow);
+                AssertEqual(50, coordinator.Snapshot!.RemainingPercent);
+                AssertEqual(RateLimitWindowKind.FiveHour, coordinator.Snapshot.WindowKind);
+                AssertEqual("5h 50% left", overlay.UsageLabelText);
+
+                // 2. Change preference to the other window (Weekly)
+                coordinator.SetUsageWindowPreference(UsageWindowPreference.Weekly);
+
+                // 3. Selected snapshot/UI changes accordingly
+                AssertEqual(70, coordinator.Snapshot!.RemainingPercent);
+                AssertEqual(RateLimitWindowKind.Weekly, coordinator.Snapshot.WindowKind);
+                AssertEqual("Weekly 70% left", overlay.UsageLabelText);
+
+                // 4. Provider ReadCount does not increase because of the preference change
+                AssertEqual(1, provider.ReadCount);
+
+                // 5. Persisted setting changes
+                AssertEqual(UsageWindowPreference.Weekly, store.Load().UsageWindow);
+
+                // 6. Switch back to FiveHour and Auto - still no provider refresh
+                coordinator.SetUsageWindowPreference(UsageWindowPreference.FiveHour);
+                AssertEqual(1, provider.ReadCount);
+                AssertEqual(50, coordinator.Snapshot!.RemainingPercent);
+                AssertEqual(RateLimitWindowKind.FiveHour, coordinator.Snapshot.WindowKind);
+                AssertEqual("5h 50% left", overlay.UsageLabelText);
+
+                coordinator.SetUsageWindowPreference(UsageWindowPreference.Auto);
+                AssertEqual(1, provider.ReadCount);
+                AssertEqual(UsageWindowPreference.Auto, store.Load().UsageWindow);
+                AssertEqual(50, coordinator.Snapshot!.RemainingPercent);
+                AssertEqual(RateLimitWindowKind.FiveHour, coordinator.Snapshot.WindowKind);
+                AssertEqual("5h 50% left", overlay.UsageLabelText);
+            });
+        }
+        catch (Exception exception)
+        {
+            failure = exception;
+        }
+    });
+    thread.SetApartmentState(ApartmentState.STA);
+    thread.Start();
+    thread.Join();
+    if (failure is not null)
+    {
+        throw failure;
+    }
+}
+
+static void DistinguishesProviderFailureFromSelectionUnavailable()
+{
+    Exception? failure = null;
+    var thread = new Thread(() =>
+    {
+        try
+        {
+            WithTemporarySettingsFile(path =>
+            {
+                var store = new UserSettingsStore(path);
+                var overlay = new UsageOverlayWindow();
+                var dummyWindow = new UsageOverlayWindow();
+                var dummyHandle = new System.Windows.Interop.WindowInteropHelper(dummyWindow).EnsureHandle();
+                NativeMethods.SetWindowPos(dummyHandle, IntPtr.Zero, 0, 0, 1200, 800, 0);
+
+                var failingProvider = new ThrowingUsageProvider(new InvalidOperationException("CLI timeout"));
+                using var coordinator = new IndicatorCoordinator(
+                    new CodexWindowTracker(),
+                    failingProvider,
+                    overlay,
+                    store);
+
+                typeof(IndicatorCoordinator)
+                    .GetField("_activeCodexWindow", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .SetValue(coordinator, dummyHandle);
+
+                // 1. FiveHour preference + provider exception -> Usage unavailable
+                coordinator.SetUsageWindowPreference(UsageWindowPreference.FiveHour);
+                coordinator.RefreshAsync(force: true).GetAwaiter().GetResult();
+                AssertEqual("Usage unavailable", overlay.UsageLabelText);
+                AssertEqual(true, overlay.IsClickable);
+
+                // 2. Weekly preference + provider exception -> Usage unavailable
+                coordinator.SetUsageWindowPreference(UsageWindowPreference.Weekly);
+                coordinator.RefreshAsync(force: true).GetAwaiter().GetResult();
+                AssertEqual("Usage unavailable", overlay.UsageLabelText);
+                AssertEqual(true, overlay.IsClickable);
+
+                // 6. Provider-error retry behavior remains unchanged
+                var retryTriggered = 0;
+                overlay.RetryRequested += (_, _) => retryTriggered++;
+                var mouseEventArgs = new System.Windows.Input.MouseButtonEventArgs(
+                    System.Windows.Input.Mouse.PrimaryDevice,
+                    0,
+                    System.Windows.Input.MouseButton.Left)
+                {
+                    RoutedEvent = System.Windows.UIElement.MouseLeftButtonUpEvent
+                };
+                overlay.RaiseEvent(mouseEventArgs);
+                AssertEqual(1, retryTriggered);
+            });
+
+            // 3. Successful reading + FiveHour absent -> 5h unavailable
+            WithTemporarySettingsFile(path =>
+            {
+                var store = new UserSettingsStore(path);
+                store.Save(UserSettings.Default with { UsageWindow = UsageWindowPreference.FiveHour });
+                var overlay = new UsageOverlayWindow();
+                var dummyWindow = new UsageOverlayWindow();
+                var dummyHandle = new System.Windows.Interop.WindowInteropHelper(dummyWindow).EnsureHandle();
+                NativeMethods.SetWindowPos(dummyHandle, IntPtr.Zero, 0, 0, 1200, 800, 0);
+
+                var weeklyOnlyProvider = new SingleReadingUsageProvider(new UsageReading(
+                    "acc",
+                    new[] { new RateLimitWindow(30, DateTimeOffset.UtcNow.AddDays(2), 10080) }));
+
+                using var coordinator = new IndicatorCoordinator(
+                    new CodexWindowTracker(),
+                    weeklyOnlyProvider,
+                    overlay,
+                    store);
+
+                typeof(IndicatorCoordinator)
+                    .GetField("_activeCodexWindow", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .SetValue(coordinator, dummyHandle);
+
+                coordinator.RefreshAsync(force: true).GetAwaiter().GetResult();
+                AssertEqual("5h unavailable", overlay.UsageLabelText);
+                AssertEqual(false, overlay.IsClickable);
+            });
+
+            // 4. Successful reading + Weekly absent -> Weekly unavailable
+            WithTemporarySettingsFile(path =>
+            {
+                var store = new UserSettingsStore(path);
+                store.Save(UserSettings.Default with { UsageWindow = UsageWindowPreference.Weekly });
+                var overlay = new UsageOverlayWindow();
+                var dummyWindow = new UsageOverlayWindow();
+                var dummyHandle = new System.Windows.Interop.WindowInteropHelper(dummyWindow).EnsureHandle();
+                NativeMethods.SetWindowPos(dummyHandle, IntPtr.Zero, 0, 0, 1200, 800, 0);
+
+                var fiveHourOnlyProvider = new SingleReadingUsageProvider(new UsageReading(
+                    "acc",
+                    new[] { new RateLimitWindow(40, DateTimeOffset.UtcNow.AddHours(2), 300) }));
+
+                using var coordinator = new IndicatorCoordinator(
+                    new CodexWindowTracker(),
+                    fiveHourOnlyProvider,
+                    overlay,
+                    store);
+
+                typeof(IndicatorCoordinator)
+                    .GetField("_activeCodexWindow", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .SetValue(coordinator, dummyHandle);
+
+                coordinator.RefreshAsync(force: true).GetAwaiter().GetResult();
+                AssertEqual("Weekly unavailable", overlay.UsageLabelText);
+                AssertEqual(false, overlay.IsClickable);
+            });
+
+            // 5. Auto with no usable selectable window -> generic Usage unavailable
+            WithTemporarySettingsFile(path =>
+            {
+                var store = new UserSettingsStore(path);
+                store.Save(UserSettings.Default with { UsageWindow = UsageWindowPreference.Auto });
+                var overlay = new UsageOverlayWindow();
+                var dummyWindow = new UsageOverlayWindow();
+                var dummyHandle = new System.Windows.Interop.WindowInteropHelper(dummyWindow).EnsureHandle();
+                NativeMethods.SetWindowPos(dummyHandle, IntPtr.Zero, 0, 0, 1200, 800, 0);
+
+                var expiredProvider = new SingleReadingUsageProvider(new UsageReading(
+                    "acc",
+                    new[] { new RateLimitWindow(40, DateTimeOffset.UtcNow.AddHours(-1), 300) }));
+
+                using var coordinator = new IndicatorCoordinator(
+                    new CodexWindowTracker(),
+                    expiredProvider,
+                    overlay,
+                    store);
+
+                typeof(IndicatorCoordinator)
+                    .GetField("_activeCodexWindow", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .SetValue(coordinator, dummyHandle);
+
+                coordinator.RefreshAsync(force: true).GetAwaiter().GetResult();
+                AssertEqual("Usage unavailable", overlay.UsageLabelText);
+            });
+        }
+        catch (Exception exception)
+        {
+            failure = exception;
+        }
+    });
+    thread.SetApartmentState(ApartmentState.STA);
+    thread.Start();
+    thread.Join();
+    if (failure is not null)
+    {
+        throw failure;
+    }
+}
+
+static void StaleCacheDoesNotResurrectAfterProviderFailure()
+{
+    Exception? failure = null;
+    var thread = new Thread(() =>
+    {
+        try
+        {
+            WithTemporarySettingsFile(path =>
+            {
+                var store = new UserSettingsStore(path);
+                store.Save(UserSettings.Default with { UsageWindow = UsageWindowPreference.FiveHour });
+                var overlay = new UsageOverlayWindow();
+                var dummyWindow = new UsageOverlayWindow();
+                var dummyHandle = new System.Windows.Interop.WindowInteropHelper(dummyWindow).EnsureHandle();
+                NativeMethods.SetWindowPos(dummyHandle, IntPtr.Zero, 0, 0, 1200, 800, 0);
+
+                var provider = new SequenceUsageProvider();
+                var validReading1 = new UsageReading(
+                    "acc",
+                    new[]
+                    {
+                        new RateLimitWindow(50, DateTimeOffset.UtcNow.AddHours(2), 300),
+                        new RateLimitWindow(30, DateTimeOffset.UtcNow.AddDays(3), 10080)
+                    });
+                provider.EnqueueSuccess(validReading1);
+                provider.EnqueueFailure(new InvalidOperationException("CLI timeout"));
+                var validReading2 = new UsageReading(
+                    "acc",
+                    new[]
+                    {
+                        new RateLimitWindow(40, DateTimeOffset.UtcNow.AddHours(2), 300),
+                        new RateLimitWindow(25, DateTimeOffset.UtcNow.AddDays(3), 10080)
+                    });
+                provider.EnqueueSuccess(validReading2);
+
+                using var coordinator = new IndicatorCoordinator(
+                    new CodexWindowTracker(),
+                    provider,
+                    overlay,
+                    store);
+
+                typeof(IndicatorCoordinator)
+                    .GetField("_activeCodexWindow", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .SetValue(coordinator, dummyHandle);
+
+                // 1-3. Successful initial read with FiveHour preference
+                coordinator.RefreshAsync(force: true).GetAwaiter().GetResult();
+                AssertEqual(1, provider.ReadCount);
+                AssertEqual(50, coordinator.Snapshot!.RemainingPercent);
+                AssertEqual(RateLimitWindowKind.FiveHour, coordinator.Snapshot.WindowKind);
+                AssertEqual("5h 50% left", overlay.UsageLabelText);
+
+                // 4-6. Later refresh fails -> UI becomes "Usage unavailable" and retry is clickable
+                coordinator.RefreshAsync(force: true).GetAwaiter().GetResult();
+                AssertEqual(2, provider.ReadCount);
+                AssertEqual("Usage unavailable", overlay.UsageLabelText);
+                AssertEqual(true, overlay.IsClickable);
+                AssertEqual(true, coordinator.Snapshot is null);
+
+                // 7-8. Change preference to Weekly -> persists, but does NOT resurrect cached weekly reading
+                coordinator.SetUsageWindowPreference(UsageWindowPreference.Weekly);
+                AssertEqual(UsageWindowPreference.Weekly, store.Load().UsageWindow);
+                AssertEqual(2, provider.ReadCount);
+                AssertEqual("Usage unavailable", overlay.UsageLabelText);
+                AssertEqual(true, overlay.IsClickable);
+                AssertEqual(true, coordinator.Snapshot is null);
+
+                // 9-11. Provider succeeds on next refresh -> fresh Weekly reading is applied
+                coordinator.RefreshAsync(force: true).GetAwaiter().GetResult();
+                AssertEqual(3, provider.ReadCount);
+                AssertEqual(75, coordinator.Snapshot!.RemainingPercent);
+                AssertEqual(RateLimitWindowKind.Weekly, coordinator.Snapshot.WindowKind);
+                AssertEqual("Weekly 75% left", overlay.UsageLabelText);
+            });
+        }
+        catch (Exception exception)
+        {
+            failure = exception;
+        }
+        finally
+        {
+            System.Windows.Threading.Dispatcher.CurrentDispatcher.InvokeShutdown();
+        }
+    });
+    thread.SetApartmentState(ApartmentState.STA);
+    thread.Start();
+    thread.Join();
+    if (failure is not null)
+    {
+        throw failure;
+    }
+}
+
 internal sealed class RecordingStartupTaskScheduler : IStartupTaskScheduler
 {
     internal Dictionary<string, StartupTaskInfo> Tasks { get; } = new(StringComparer.Ordinal);
@@ -2930,17 +3595,53 @@ internal sealed class RecordingHttpMessageHandler(
     }
 }
 
+internal sealed class SequenceUsageProvider : IUsageProvider
+{
+    private readonly Queue<Func<Task<UsageReading>>> _responses = new();
+    internal int ReadCount { get; private set; }
+
+    internal void EnqueueSuccess(UsageReading reading) =>
+        _responses.Enqueue(() => Task.FromResult(reading));
+
+    internal void EnqueueFailure(Exception exception) =>
+        _responses.Enqueue(() => Task.FromException<UsageReading>(exception));
+
+    public Task<UsageReading> ReadAsync(CancellationToken cancellationToken)
+    {
+        ReadCount++;
+        if (_responses.Count > 0)
+        {
+            return _responses.Dequeue()();
+        }
+
+        throw new InvalidOperationException("No response configured.");
+    }
+}
+
+internal sealed class ThrowingUsageProvider(Exception exception) : IUsageProvider
+{
+    public Task<UsageReading> ReadAsync(CancellationToken cancellationToken) => Task.FromException<UsageReading>(exception);
+}
+
+internal sealed class SingleReadingUsageProvider(UsageReading reading) : IUsageProvider
+{
+    public Task<UsageReading> ReadAsync(CancellationToken cancellationToken) => Task.FromResult(reading);
+}
+
 internal sealed class CountingUsageProvider : IUsageProvider
 {
     internal int ReadCount { get; private set; }
 
-    public Task<UsageSnapshot> ReadAsync(CancellationToken cancellationToken)
+    public Task<UsageReading> ReadAsync(CancellationToken cancellationToken)
     {
         ReadCount++;
-        return Task.FromResult(new UsageSnapshot(
+        return Task.FromResult(new UsageReading(
             "test-account",
-            50,
-            DateTimeOffset.UtcNow.AddHours(1),
+            new[]
+            {
+                new RateLimitWindow(50, DateTimeOffset.UtcNow.AddHours(1), 300),
+                new RateLimitWindow(30, DateTimeOffset.UtcNow.AddDays(3), 10080)
+            },
             DateTimeOffset.UtcNow.AddMinutes(30)));
     }
 }

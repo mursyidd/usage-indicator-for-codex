@@ -20,7 +20,7 @@ owned `bin` entry to the current user's `PATH`. A standalone single-file
 The installed launcher provides
 the public `start`, `stop`, `status`, `version`, `check-update`, `update`,
 `enable-startup`, `disable-startup`, `enable-credit-expiry`,
-`disable-credit-expiry`, and `help` verbs. The GUI remains the
+`disable-credit-expiry`, `usage-window`, and `help` verbs. The GUI remains the
 managed command host and is not a public executable interface. The release
 contains exactly the installer and its checksum. The installer displays
 repository `LICENSE` and installs its byte-identical copy as `LICENSE.txt`.
@@ -37,7 +37,10 @@ Usage [████████████████████] 100% left |
 
 Display rules:
 
-- Show only the active usage limit with the lowest remaining percentage.
+- By default (Auto), show the active usage limit with the lowest remaining percentage.
+- The 5-hour and weekly usage windows can also be explicitly selected via `usage-window five-hour` or `usage-window weekly`.
+- Labels identify the displayed window: `5h 72% left`, `Weekly 64% left`, or neutral `Usage 64% left` for generic windows.
+- When an explicit window is requested but unavailable or expired, display `5h unavailable` or `Weekly unavailable` without silently substituting another window.
 - Show the reset timestamp belonging to that selected limit.
 - Convert the timestamp to the user's Windows local time internally.
 - Do not display `Resets`, `expires`, a timezone abbreviation, or a UTC offset.
@@ -239,7 +242,13 @@ automatic startup remains explicit.
 Credit expiry is disabled by default. `usage-indicator enable-credit-expiry`
 and `usage-indicator disable-credit-expiry` persist the preference and apply it
 immediately through the running instance when present, without refreshing
-usage. Status reports `credit-expiry: enabled` or `credit-expiry: disabled`
+usage.
+
+The usage window preference defaults to `auto`. `usage-indicator usage-window auto`,
+`usage-indicator usage-window five-hour`, and `usage-indicator usage-window weekly`
+persist the preference and apply it immediately through the running instance
+from cached usage data, without an app-server refresh. Status reports
+`usage-window: auto|five-hour|weekly` and `credit-expiry: enabled|disabled`
 between the indicator and startup lines.
 
 The installed uninstaller removes application files and only the PATH entry it
@@ -266,7 +275,7 @@ The design is satisfied when:
 
 1. The visible display remains `Usage [████████████████████] 100% left | [local reset timestamp]`, with the approved narrow, loading, and unavailable variants.
 2. The indicator uses the approved text, date, percentage, color, and responsive formats.
-3. Only the most restrictive active limit is displayed.
+3. By default (Auto), the most restrictive active limit is displayed, while explicit 5-hour or weekly preferences select those respective windows with explicit unavailable states when absent.
 4. Timestamps are formatted in the user's Windows local time without a timezone label or UTC offset.
 5. Documentation and runtime behavior identify the configured local Codex CLI account as the sole usage scope; they make no claim of automatic Desktop-account following.
 6. Missing CLI authentication, incompatible or malformed responses, timeouts, and provider failures produce the neutral unavailable state.

@@ -1,6 +1,8 @@
-using System.Text.Json;
 using System.IO;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using UsageIndicatorForCodex.Core;
 
 namespace UsageIndicatorForCodex.Services;
 
@@ -8,7 +10,8 @@ public sealed record UserSettings(
     bool Enabled,
     double HorizontalOffset,
     double VerticalOffset,
-    bool CreditExpiryEnabled = false)
+    bool CreditExpiryEnabled = false,
+    UsageWindowPreference UsageWindow = UsageWindowPreference.Auto)
 {
     public static UserSettings Default { get; } = new(true, 0, 6);
 }
@@ -16,7 +19,7 @@ public sealed record UserSettings(
 public sealed class UserSettingsStore
 {
     internal const double MaximumOffset = 500;
-    private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
+    private static readonly JsonSerializerOptions JsonOptions = CreateJsonOptions();
     private readonly string _path;
     private readonly string? _legacyPath;
     private readonly Action? _beforeMigrationCommit;
@@ -107,6 +110,44 @@ public sealed class UserSettingsStore
 
     internal static string GetLegacyPath() =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CodexUsageIndicator", "settings.json");
+
+    public static string FormatUsageWindowPreference(UsageWindowPreference preference) => preference switch
+    {
+        UsageWindowPreference.FiveHour => "five-hour",
+        UsageWindowPreference.Weekly => "weekly",
+        _ => "auto"
+    };
+
+    public static bool TryParseUsageWindowPreference(string? value, out UsageWindowPreference preference)
+    {
+        if (string.Equals(value, "auto", StringComparison.OrdinalIgnoreCase))
+        {
+            preference = UsageWindowPreference.Auto;
+            return true;
+        }
+
+        if (string.Equals(value, "five-hour", StringComparison.OrdinalIgnoreCase))
+        {
+            preference = UsageWindowPreference.FiveHour;
+            return true;
+        }
+
+        if (string.Equals(value, "weekly", StringComparison.OrdinalIgnoreCase))
+        {
+            preference = UsageWindowPreference.Weekly;
+            return true;
+        }
+
+        preference = UsageWindowPreference.Auto;
+        return false;
+    }
+
+    private static JsonSerializerOptions CreateJsonOptions()
+    {
+        var options = new JsonSerializerOptions { WriteIndented = true };
+        options.Converters.Add(new UsageWindowPreferenceJsonConverter());
+        return options;
+    }
 
     private UserSettings Migrate(UserSettings settings)
     {
@@ -255,7 +296,17 @@ public sealed class UserSettingsStore
             creditExpiryEnabled = creditExpiry.GetBoolean();
         }
 
-        return new UserSettings(enabled.GetBoolean(), horizontal, vertical, creditExpiryEnabled);
+        var usageWindow = UsageWindowPreference.Auto;
+        if (root.TryGetProperty(nameof(UserSettings.UsageWindow), out var usageWindowElement))
+        {
+            if (usageWindowElement.ValueKind != JsonValueKind.String
+                || !TryParseUsageWindowPreference(usageWindowElement.GetString(), out usageWindow))
+            {
+                return null;
+            }
+        }
+
+        return new UserSettings(enabled.GetBoolean(), horizontal, vertical, creditExpiryEnabled, usageWindow);
     }
 
     private static bool IsValid(UserSettings settings) =>
@@ -263,4 +314,23 @@ public sealed class UserSettingsStore
         && double.IsFinite(settings.VerticalOffset)
         && Math.Abs(settings.HorizontalOffset) <= MaximumOffset
         && Math.Abs(settings.VerticalOffset) <= MaximumOffset;
+
+    private sealed class UsageWindowPreferenceJsonConverter : JsonConverter<UsageWindowPreference>
+    {
+        public override UsageWindowPreference Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+        {
+            if (reader.TokenType == JsonTokenType.String &&
+                TryParseUsageWindowPreference(reader.GetString(), out var preference))
+            {
+                return preference;
+            }
+
+            throw new JsonException("Invalid usage window preference value.");
+        }
+
+        public override void Write(Utf8JsonWriter writer, UsageWindowPreference value, JsonSerializerOptions options)
+        {
+            writer.WriteStringValue(FormatUsageWindowPreference(value));
+        }
+    }
 }

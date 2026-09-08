@@ -610,6 +610,9 @@ static int WriteManagedConsoleResult(IReadOnlyList<string> arguments)
           usage-indicator disable-startup
           usage-indicator enable-credit-expiry
           usage-indicator disable-credit-expiry
+          usage-indicator usage-window auto
+          usage-indicator usage-window five-hour
+          usage-indicator usage-window weekly
           usage-indicator help
 
         Keyboard shortcut:

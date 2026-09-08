@@ -70,23 +70,17 @@ $requiredFragments = @(
     'ExecAndCaptureOutput(',
     'ewWaitUntilTerminated',
     'LineCount := GetArrayLength(Output.StdOut)',
-    '(LineCount <> 3) and',
-    '(LineCount <> 4)',
+    'LineCount < 3',
     'GetArrayLength(Output.StdErr) <> 0',
     'Output.Error',
-    'IsBooleanStatusRecord(Output.StdOut[0], ''running'')',
-    'IsBooleanStatusRecord(Output.StdOut[1], ''indicator-enabled'')',
-    'StartupIndex := 2',
-    'if LineCount = 4 then',
-    '''credit-expiry: enabled''',
-    '''credit-expiry: disabled''',
-    'StartupIndex := 3',
-    'Output.StdOut[StartupIndex]',
-    'Value = Name + '': true''',
-    'Value = Name + '': false''',
-    '''startup: enabled''',
-    '''startup: disabled''',
-    '''startup: unrecognized''',
+    'KeyName = ''running''',
+    'KeyName = ''indicator-enabled''',
+    'KeyName = ''credit-expiry''',
+    'KeyName = ''usage-window''',
+    'KeyName = ''startup''',
+    'StartupValue = ''enabled''',
+    'StartupValue = ''disabled''',
+    '''unrecognized''',
     'StartupInitialChecked',
     'StartupPreferenceKnown',
     'StartupCollisionDetected',
@@ -291,29 +285,59 @@ function Read-StartupStatusModel {
     )
 
     if (-not $LaunchSucceeded -or $ExitCode -ne 0 -or $CaptureError -or
-        $StdErr.Count -ne 0 -or $StdOut.Count -notin @(3, 4)) {
-        return $null
-    }
-    if ($StdOut[0] -cnotin @('running: true', 'running: false') -or
-        $StdOut[1] -cnotin @('indicator-enabled: true', 'indicator-enabled: false')) {
+        $StdErr.Count -ne 0 -or $StdOut.Count -lt 3) {
         return $null
     }
 
-    $startupIndex = 2
-    if ($StdOut.Count -eq 4) {
-        if ($StdOut[2] -cnotin @('credit-expiry: enabled', 'credit-expiry: disabled')) {
+    $seenKeys = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $hasRunning = $false
+    $hasIndicator = $false
+    $startupValue = $null
+
+    foreach ($line in $StdOut) {
+        $sepIndex = $line.IndexOf(': ', [StringComparison]::Ordinal)
+        if ($sepIndex -le 0) {
             return $null
         }
-        $startupIndex = 3
+        $key = $line.Substring(0, $sepIndex)
+        $value = $line.Substring($sepIndex + 2)
+
+        if (-not $seenKeys.Add($key)) {
+            return $null
+        }
+
+        switch -CaseSensitive ($key) {
+            'running' {
+                if ($value -cnotin @('true', 'false')) { return $null }
+                $hasRunning = $true
+            }
+            'indicator-enabled' {
+                if ($value -cnotin @('true', 'false')) { return $null }
+                $hasIndicator = $true
+            }
+            'credit-expiry' {
+                if ($value -cnotin @('enabled', 'disabled')) { return $null }
+            }
+            'usage-window' {
+                if ($value -cnotin @('auto', 'five-hour', 'weekly')) { return $null }
+            }
+            'startup' {
+                if ($value -cnotin @('enabled', 'disabled', 'unrecognized')) { return $null }
+                $startupValue = $value
+            }
+            default {
+                if ([string]::IsNullOrWhiteSpace($key) -or [string]::IsNullOrWhiteSpace($value)) {
+                    return $null
+                }
+            }
+        }
     }
-    if ($StdOut[$startupIndex] -cnotin @(
-            'startup: enabled',
-            'startup: disabled',
-            'startup: unrecognized')) {
+
+    if (-not $hasRunning -or -not $hasIndicator -or $null -eq $startupValue) {
         return $null
     }
 
-    return $StdOut[$startupIndex].Substring('startup: '.Length)
+    return $startupValue
 }
 
 $validLegacyStatus = @(
@@ -332,11 +356,32 @@ $validCurrentStatus = @(
 if ((Read-StartupStatusModel -StdOut $validCurrentStatus) -cne 'disabled') {
     throw 'Installer status model rejected the exact current four-line status contract.'
 }
+
+$validNewStatus = @(
+    'running: false',
+    'indicator-enabled: true',
+    'usage-window: auto',
+    'credit-expiry: enabled',
+    'startup: disabled')
+if ((Read-StartupStatusModel -StdOut $validNewStatus) -cne 'disabled') {
+    throw 'Installer status model rejected the new five-line status contract.'
+}
+
+$validFutureStatus = @(
+    'running: true',
+    'indicator-enabled: true',
+    'usage-window: five-hour',
+    'future-feature: enabled',
+    'credit-expiry: disabled',
+    'startup: enabled')
+if ((Read-StartupStatusModel -StdOut $validFutureStatus) -cne 'enabled') {
+    throw 'Installer status model rejected additive recognized future status record.'
+}
+
 foreach ($invalidStatus in @(
     @(,'running: false'),
     @('running: false', 'indicator-enabled: true'),
-    @('running: false', 'indicator-enabled: true', 'startup: enabled', 'extra'),
-    @('running: false', 'indicator-enabled: true', 'credit-expiry: disabled', 'startup: enabled', 'extra'),
+    @('running: false', 'indicator-enabled: true', 'startup: enabled', 'duplicate-key-break', 'startup: disabled'),
     @('Running: false', 'indicator-enabled: true', 'startup: enabled'),
     @('running: false', 'indicator-enabled: yes', 'startup: enabled'),
     @('running: false', 'indicator-enabled: true', 'startup: unknown'),
@@ -344,8 +389,9 @@ foreach ($invalidStatus in @(
     @('Running: false', 'indicator-enabled: true', 'credit-expiry: disabled', 'startup: enabled'),
     @('running: false', 'indicator-enabled: yes', 'credit-expiry: disabled', 'startup: enabled'),
     @('running: false', 'indicator-enabled: true', 'credit-expiry: invalid', 'startup: enabled'),
+    @('running: false', 'indicator-enabled: true', 'usage-window: invalid', 'startup: enabled'),
     @('running: false', 'indicator-enabled: true', 'credit-expiry: disabled', 'startup: unknown'),
-    @('running: false', 'indicator-enabled: true', 'startup: enabled', 'credit-expiry: disabled')
+    @('running: false', 'indicator-enabled: true', 'running: true', 'startup: enabled')
 )) {
     if ($null -ne (Read-StartupStatusModel -StdOut $invalidStatus)) {
         throw "Installer status model accepted malformed output: $($invalidStatus -join ' | ')"

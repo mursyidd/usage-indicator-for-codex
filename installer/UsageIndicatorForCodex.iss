@@ -100,7 +100,6 @@ function NormalizeInstallPath(Value: string): string;
 begin
   Result := RemoveBackslashUnlessRoot(ExpandFileName(Trim(Value)));
 end;
-
 function IsAbsoluteInstallPath(const Value: string): Boolean;
 begin
   Result :=
@@ -300,9 +299,16 @@ var
   CliPath: string;
   LineCount: Integer;
   ResultCode: Integer;
-  StartupIndex: Integer;
   Output: TExecOutput;
   LaunchSucceeded: Boolean;
+  Index: Integer;
+  Line: string;
+  SepPos: Integer;
+  KeyName: string;
+  ValueStr: string;
+  HasRunning, HasIndicatorEnabled, HasStartup: Boolean;
+  HasCreditExpiry, HasUsageWindow: Boolean;
+  StartupValue: string;
 begin
   Result := False;
   PreferenceKnown := False;
@@ -330,48 +336,108 @@ begin
   if (not LaunchSucceeded) or
      (ResultCode <> 0) or
      Output.Error or
-     ((LineCount <> 3) and
-      (LineCount <> 4)) or
+     (LineCount < 3) or
      (GetArrayLength(Output.StdErr) <> 0) then
   begin
     Log('Existing startup status inspection returned an unusable result.');
     Exit;
   end;
 
-  if (not IsBooleanStatusRecord(Output.StdOut[0], 'running')) or
-     (not IsBooleanStatusRecord(Output.StdOut[1], 'indicator-enabled')) then
-  begin
-    Log('Existing startup status inspection returned malformed records.');
-    Exit;
-  end;
+  HasRunning := False;
+  HasIndicatorEnabled := False;
+  HasStartup := False;
+  HasCreditExpiry := False;
+  HasUsageWindow := False;
+  StartupValue := '';
 
-  StartupIndex := 2;
-  if LineCount = 4 then
+  for Index := 0 to LineCount - 1 do
   begin
-    if (Output.StdOut[2] <> 'credit-expiry: enabled') and
-       (Output.StdOut[2] <> 'credit-expiry: disabled') then
+    Line := Output.StdOut[Index];
+    SepPos := Pos(': ', Line);
+    if SepPos <= 1 then
     begin
       Log('Existing startup status inspection returned malformed records.');
       Exit;
     end;
-    StartupIndex := 3;
+
+    KeyName := Copy(Line, 1, SepPos - 1);
+    ValueStr := Copy(Line, SepPos + 2, Length(Line) - SepPos - 1);
+
+    if KeyName = 'running' then
+    begin
+      if HasRunning or ((ValueStr <> 'true') and (ValueStr <> 'false')) then
+      begin
+        Log('Existing startup status inspection returned malformed records.');
+        Exit;
+      end;
+      HasRunning := True;
+    end
+    else if KeyName = 'indicator-enabled' then
+    begin
+      if HasIndicatorEnabled or ((ValueStr <> 'true') and (ValueStr <> 'false')) then
+      begin
+        Log('Existing startup status inspection returned malformed records.');
+        Exit;
+      end;
+      HasIndicatorEnabled := True;
+    end
+    else if KeyName = 'credit-expiry' then
+    begin
+      if HasCreditExpiry or ((ValueStr <> 'enabled') and (ValueStr <> 'disabled')) then
+      begin
+        Log('Existing startup status inspection returned malformed records.');
+        Exit;
+      end;
+      HasCreditExpiry := True;
+    end
+    else if KeyName = 'usage-window' then
+    begin
+      if HasUsageWindow or
+         ((ValueStr <> 'auto') and
+          (ValueStr <> 'five-hour') and
+          (ValueStr <> 'weekly')) then
+      begin
+        Log('Existing startup status inspection returned malformed records.');
+        Exit;
+      end;
+      HasUsageWindow := True;
+    end
+    else if KeyName = 'startup' then
+    begin
+      if HasStartup or
+         ((ValueStr <> 'enabled') and
+          (ValueStr <> 'disabled') and
+          (ValueStr <> 'unrecognized')) then
+      begin
+        Log('Existing startup status inspection returned malformed records.');
+        Exit;
+      end;
+      HasStartup := True;
+      StartupValue := ValueStr;
+    end
+    else
+    begin
+      if (Length(KeyName) = 0) or (Length(ValueStr) = 0) then
+      begin
+        Log('Existing startup status inspection returned malformed records.');
+        Exit;
+      end;
+    end;
   end;
 
-  if (Output.StdOut[StartupIndex] <> 'startup: enabled') and
-     (Output.StdOut[StartupIndex] <> 'startup: disabled') and
-     (Output.StdOut[StartupIndex] <> 'startup: unrecognized') then
+  if (not HasRunning) or (not HasIndicatorEnabled) or (not HasStartup) then
   begin
     Log('Existing startup status inspection returned malformed records.');
     Exit;
   end;
 
   Result := True;
-  if Output.StdOut[StartupIndex] = 'startup: enabled' then
+  if StartupValue = 'enabled' then
   begin
     PreferenceKnown := True;
     StartupEnabled := True;
   end
-  else if Output.StdOut[StartupIndex] = 'startup: disabled' then
+  else if StartupValue = 'disabled' then
   begin
     PreferenceKnown := True;
     StartupEnabled := False;

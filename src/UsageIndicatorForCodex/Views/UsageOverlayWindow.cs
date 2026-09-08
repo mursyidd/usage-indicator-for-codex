@@ -119,6 +119,8 @@ internal sealed class UsageOverlayWindow : Window
 
     internal bool IsResetIconVisible => _resetIcon.Visibility == Visibility.Visible;
     internal bool IsCreditIconVisible => _creditIcon.Visibility == Visibility.Visible;
+    internal string UsageLabelText => _usageLabel.Text;
+    internal bool IsClickable => _clickable;
 
     internal void SetOwner(nint owner)
     {
@@ -131,14 +133,16 @@ internal sealed class UsageOverlayWindow : Window
         IndicatorState state,
         UsageSnapshot? snapshot,
         bool creditExpiryEnabled,
-        double availableWidth)
+        double availableWidth,
+        UnavailableReason unavailableReason = UnavailableReason.Provider,
+        UsageWindowPreference preference = UsageWindowPreference.Auto)
     {
         var isAvailable = state == IndicatorState.Available && snapshot is not null;
         var showCreditDetails = isAvailable
             && creditExpiryEnabled
             && snapshot!.CreditExpiresAt is { } creditExpiresAt
             && creditExpiresAt > DateTimeOffset.UtcNow;
-        _clickable = state == IndicatorState.Unavailable;
+        _clickable = state == IndicatorState.Unavailable && unavailableReason == UnavailableReason.Provider;
         _dateLabel.Text = isAvailable ? IndicatorPresentation.FormatResetTime(snapshot!.ResetsAt) : "—";
 
         _creditDateLabel.Text = showCreditDetails
@@ -165,7 +169,7 @@ internal sealed class UsageOverlayWindow : Window
         candidates.Add((OverlayLayout.Compact, false));
         foreach (var candidate in candidates)
         {
-            ApplyLayout(state, snapshot, candidate.Layout, candidate.ShowCreditDetails);
+            ApplyLayout(state, snapshot, candidate.Layout, candidate.ShowCreditDetails, unavailableReason, preference);
             _container.InvalidateMeasure();
             _container.Measure(new Size(double.PositiveInfinity, OverlayHeightDip));
             _renderedWidthDip = Math.Ceiling(_container.DesiredSize.Width);
@@ -187,9 +191,11 @@ internal sealed class UsageOverlayWindow : Window
         IndicatorState state,
         UsageSnapshot? snapshot,
         OverlayLayout layout,
-        bool showCreditDetails)
+        bool showCreditDetails,
+        UnavailableReason unavailableReason,
+        UsageWindowPreference preference)
     {
-        _usageLabel.Text = IndicatorPresentation.FormatUsageLabel(state, snapshot, layout);
+        _usageLabel.Text = IndicatorPresentation.FormatUsageLabel(state, snapshot, layout, unavailableReason, preference);
         var isAvailable = state == IndicatorState.Available && snapshot is not null;
         var showBar = layout is OverlayLayout.Full or OverlayLayout.Narrow;
         var showDetails = layout == OverlayLayout.Full;

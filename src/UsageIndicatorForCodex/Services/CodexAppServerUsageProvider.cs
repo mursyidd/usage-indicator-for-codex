@@ -7,12 +7,12 @@ namespace UsageIndicatorForCodex.Services;
 
 public interface IUsageProvider
 {
-    Task<UsageSnapshot> ReadAsync(CancellationToken cancellationToken);
+    Task<UsageReading> ReadAsync(CancellationToken cancellationToken);
 }
 
 public sealed class CodexAppServerUsageProvider : IUsageProvider
 {
-    public Task<UsageSnapshot> ReadAsync(CancellationToken cancellationToken) =>
+    public Task<UsageReading> ReadAsync(CancellationToken cancellationToken) =>
         new CodexCliAppServerReader().ReadAsync(cancellationToken);
 }
 
@@ -87,7 +87,7 @@ public sealed class CodexCliAppServerReader
         _timeout = timeout;
     }
 
-    public async Task<UsageSnapshot> ReadAsync(CancellationToken cancellationToken)
+    public async Task<UsageReading> ReadAsync(CancellationToken cancellationToken)
     {
         using var process = StartAppServer();
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -115,7 +115,7 @@ public sealed class CodexCliAppServerReader
             var windows = AppServerResponses.ExtractRateLimitWindows(result);
             var creditExpiresAt = AppServerResponses.ExtractEarliestResetCreditExpiry(result, DateTimeOffset.UtcNow);
 
-            return IndicatorPresentation.SelectMostRestrictive(fingerprint, windows, creditExpiresAt);
+            return new UsageReading(fingerprint, windows, creditExpiresAt);
         }
         finally
         {

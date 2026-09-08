@@ -17,10 +17,12 @@ internal enum CommandLineAction
     DisableStartup,
     EnableCreditExpiry,
     DisableCreditExpiry,
+    SetUsageWindowAuto,
+    SetUsageWindowFiveHour,
+    SetUsageWindowWeekly,
     Help,
     Invalid
 }
-
 internal sealed record CommandLineOptions(CommandLineAction Action, int ExitCode, string Message)
 {
     internal const string Usage = """
@@ -37,6 +39,9 @@ internal sealed record CommandLineOptions(CommandLineAction Action, int ExitCode
           usage-indicator disable-startup
           usage-indicator enable-credit-expiry
           usage-indicator disable-credit-expiry
+          usage-indicator usage-window auto
+          usage-indicator usage-window five-hour
+          usage-indicator usage-window weekly
           usage-indicator help
 
         Keyboard shortcut:
@@ -50,6 +55,22 @@ internal sealed record CommandLineOptions(CommandLineAction Action, int ExitCode
         if (arguments.Count == 0)
         {
             return new CommandLineOptions(CommandLineAction.Run, 0, string.Empty);
+        }
+
+        if (arguments.Count == 2 && string.Equals(arguments[0], "usage-window", StringComparison.Ordinal))
+        {
+            return arguments[1] switch
+            {
+                "auto" => new CommandLineOptions(CommandLineAction.SetUsageWindowAuto, 0, string.Empty),
+                "five-hour" => new CommandLineOptions(CommandLineAction.SetUsageWindowFiveHour, 0, string.Empty),
+                "weekly" => new CommandLineOptions(CommandLineAction.SetUsageWindowWeekly, 0, string.Empty),
+                _ => Invalid($"Unknown usage-window mode: {arguments[1]}")
+            };
+        }
+
+        if (arguments.Count == 1 && string.Equals(arguments[0], "usage-window", StringComparison.Ordinal))
+        {
+            return Invalid("Usage window command requires a mode: auto, five-hour, or weekly.");
         }
 
         if (arguments.Count != 1)

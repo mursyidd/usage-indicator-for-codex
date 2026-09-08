@@ -7,7 +7,10 @@ internal enum InstanceCommand
 {
     Exit,
     EnableCreditExpiry,
-    DisableCreditExpiry
+    DisableCreditExpiry,
+    SetUsageWindowAuto,
+    SetUsageWindowFiveHour,
+    SetUsageWindowWeekly
 }
 
 internal sealed record InstanceIdentity(string MutexName, string PipeName);
