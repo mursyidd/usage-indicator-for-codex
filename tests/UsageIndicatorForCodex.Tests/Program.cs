@@ -267,7 +267,7 @@ static void UsesCanonicalAssemblyIdentities()
 
 static void UsesAuthoritativeProductVersion()
 {
-    AssertEqual("0.3.0", ProductInfo.Version);
+    AssertEqual("0.3.1", ProductInfo.Version);
     AssertEqual(
         ProductInfo.Version,
         typeof(UsageIndicatorForCodex.App).Assembly
@@ -880,7 +880,7 @@ static void ChecksForUpdatesWithoutDownloadingAssets()
         AssertEqual(
             "https://api.github.com/repos/example/project/releases/latest",
             request.RequestUri!.AbsoluteUri);
-        return JsonResponse(CreateReleaseJson("0.3.1"));
+        return JsonResponse(CreateReleaseJson("0.3.2"));
     });
     using var client = new HttpClient(handler);
     var result = new ReleaseUpdateClient(
@@ -893,7 +893,7 @@ static void ChecksForUpdatesWithoutDownloadingAssets()
 
     AssertEqual(true, result.IsAvailable);
     AssertEqual(1, handler.Requests.Count);
-    AssertEqual("Update available: 0.3.1 (current 0.3.0).", result.Message);
+    AssertEqual("Update available: 0.3.2 (current 0.3.1).", result.Message);
 }
 
 static void DownloadsOnlyChecksumVerifiedInstallers()
