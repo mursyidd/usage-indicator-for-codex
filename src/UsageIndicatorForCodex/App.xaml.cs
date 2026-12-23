@@ -153,16 +153,25 @@ public partial class App : System.Windows.Application
 
     protected override void OnExit(ExitEventArgs eventArgs)
     {
-        _singleInstance?.Dispose();
-        _hotkey?.Dispose();
-        _coordinator?.Dispose();
-        base.OnExit(eventArgs);
+        try
+        {
+            _singleInstance?.Dispose();
+        }
+        finally
+        {
+            _hotkey?.Dispose();
+            _coordinator?.Dispose();
+            base.OnExit(eventArgs);
+        }
     }
 
-    private async Task<bool> HandleInstanceCommandAsync(InstanceCommand command, CancellationToken cancellationToken)
+    private Task<bool> HandleInstanceCommandAsync(InstanceCommand command, CancellationToken cancellationToken)
     {
-        var operation = Dispatcher.InvokeAsync(() => ApplyInstanceCommand(_coordinator, command));
-        return await operation.Task;
+        // OnExit joins the pipe servers on this dispatcher, so pending commands must abort without being dispatched.
+        return Dispatcher.InvokeAsync(
+            () => ApplyInstanceCommand(_coordinator, command),
+            System.Windows.Threading.DispatcherPriority.Normal,
+            cancellationToken).Task;
     }
 
     internal static bool ApplyInstanceCommand(IndicatorCoordinator? coordinator, InstanceCommand command)

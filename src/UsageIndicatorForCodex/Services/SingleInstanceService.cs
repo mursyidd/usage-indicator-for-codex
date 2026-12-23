@@ -190,17 +190,28 @@ internal sealed class SingleInstanceService : IDisposable
         }
 
         _disposed = true;
-        _serverCancellation?.Cancel();
-        _serverTask?.GetAwaiter().GetResult();
-        _serverCancellation?.Dispose();
-        if (IsPrimary)
+        using var cancellation = _serverCancellation;
+        try
         {
-            ReleaseOwnedMutexes();
+            cancellation?.Cancel();
+            _serverTask?.GetAwaiter().GetResult();
         }
-
-        foreach (var mutex in _mutexes)
+        finally
         {
-            mutex.Dispose();
+            try
+            {
+                if (IsPrimary)
+                {
+                    ReleaseOwnedMutexes();
+                }
+            }
+            finally
+            {
+                foreach (var mutex in _mutexes)
+                {
+                    mutex.Dispose();
+                }
+            }
         }
     }
 

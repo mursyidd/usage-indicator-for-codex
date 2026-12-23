@@ -20,6 +20,13 @@ internal sealed class UsageOverlayWindow : Window
     private const double IconToTimestampGapDip = 4d;
     internal const string ResetIconGeometryData = "M 1.75,5.25 C 2.4,2.8 5.05,1.35 7.45,2.15 C 8.55,2.5 9.45,3.25 10.1,4.25 M 10.1,1.65 L 10.1,4.25 L 7.5,4.25 M 10.25,6.75 C 9.6,9.2 6.95,10.65 4.55,9.85 C 3.45,9.5 2.55,8.75 1.9,7.75 M 1.9,10.35 L 1.9,7.75 L 4.5,7.75";
     internal const string CreditIconGeometryData = "M 6,1.25 A 4.75,4.75 0 1 1 5.999,1.25 M 6,3.1 L 6,8.9 M 7.65,4.15 C 7.25,3.55 6.7,3.25 6,3.25 C 5.1,3.25 4.5,3.7 4.5,4.4 C 4.5,5.15 5.15,5.5 6,5.75 C 6.85,6 7.5,6.35 7.5,7.1 C 7.5,7.8 6.9,8.25 6,8.25 C 5.3,8.25 4.7,7.95 4.3,7.35";
+    private static readonly System.Windows.Media.Brush NeutralTone = FrozenBrush(new SolidColorBrush(Color.FromRgb(161, 161, 170)));
+    private static readonly System.Windows.Media.Brush GreenTone = FrozenBrush(new SolidColorBrush(Color.FromRgb(34, 197, 94)));
+    private static readonly System.Windows.Media.Brush AmberTone = FrozenBrush(new SolidColorBrush(Color.FromRgb(245, 158, 11)));
+    private static readonly System.Windows.Media.Brush RedTone = FrozenBrush(new SolidColorBrush(Color.FromRgb(239, 68, 68)));
+    private static readonly System.Windows.Media.Brush TrackBrush = FrozenBrush(new SolidColorBrush(Color.FromRgb(82, 82, 91)));
+    private static readonly System.Windows.Media.Brush LoadingPattern = CreatePatternBrush(dotted: true);
+    private static readonly System.Windows.Media.Brush UnavailablePattern = CreatePatternBrush(dotted: false);
     private readonly Border _container;
     private readonly Border _barFill;
     private readonly Border _barTrack;
@@ -65,7 +72,7 @@ internal sealed class UsageOverlayWindow : Window
         {
             Width = 140,
             Height = 5,
-            Background = new SolidColorBrush(Color.FromRgb(82, 82, 91)),
+            Background = TrackBrush,
             CornerRadius = new CornerRadius(3),
             Child = _barFill,
             VerticalAlignment = VerticalAlignment.Center
@@ -153,10 +160,10 @@ internal sealed class UsageOverlayWindow : Window
         _barFill.Width = _barTrack.Width * percentage / 100;
         _barFill.Background = ToneBrush(isAvailable ? IndicatorPresentation.GetTone(percentage) : IndicatorTone.Neutral);
         _barTrack.Background = state == IndicatorState.Loading
-            ? PatternBrush(dotted: true)
+            ? LoadingPattern
             : state == IndicatorState.Unavailable
-                ? PatternBrush(dotted: false)
-                : new SolidColorBrush(Color.FromRgb(82, 82, 91));
+                ? UnavailablePattern
+                : TrackBrush;
 
         var candidates = new List<(OverlayLayout Layout, bool ShowCreditDetails)>();
         if (showCreditDetails)
@@ -292,15 +299,21 @@ internal sealed class UsageOverlayWindow : Window
 
     private static System.Windows.Media.Brush ToneBrush(IndicatorTone tone) => tone switch
     {
-        IndicatorTone.Green => new SolidColorBrush(Color.FromRgb(34, 197, 94)),
-        IndicatorTone.Amber => new SolidColorBrush(Color.FromRgb(245, 158, 11)),
-        IndicatorTone.Red => new SolidColorBrush(Color.FromRgb(239, 68, 68)),
-        _ => new SolidColorBrush(Color.FromRgb(161, 161, 170))
+        IndicatorTone.Green => GreenTone,
+        IndicatorTone.Amber => AmberTone,
+        IndicatorTone.Red => RedTone,
+        _ => NeutralTone
     };
 
-    private static System.Windows.Media.Brush PatternBrush(bool dotted)
+    private static System.Windows.Media.Brush FrozenBrush(System.Windows.Media.Brush brush)
     {
-        var color = new SolidColorBrush(Color.FromRgb(161, 161, 170));
+        brush.Freeze();
+        return brush;
+    }
+
+    private static System.Windows.Media.Brush CreatePatternBrush(bool dotted)
+    {
+        var color = NeutralTone;
         var drawing = new DrawingGroup();
         if (dotted)
         {
@@ -311,13 +324,13 @@ internal sealed class UsageOverlayWindow : Window
             drawing.Children.Add(new GeometryDrawing(null, new Pen(color, 1), new LineGeometry(new Point(0, 2.5), new Point(6, 2.5))));
         }
 
-        return new DrawingBrush(drawing)
+        return FrozenBrush(new DrawingBrush(drawing)
         {
             TileMode = TileMode.Tile,
             Viewport = new Rect(0, 0, 6, 5),
             ViewportUnits = BrushMappingMode.Absolute,
             Viewbox = new Rect(0, 0, 6, 5),
             ViewboxUnits = BrushMappingMode.Absolute
-        };
+        });
     }
 }

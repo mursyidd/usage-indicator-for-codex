@@ -76,8 +76,10 @@ public static class StartupTaskManager
         ArgumentException.ThrowIfNullOrWhiteSpace(executablePath);
         ArgumentNullException.ThrowIfNull(scheduler);
         var inventory = ReadInventory(executablePath, scheduler);
+        // Registration enables the replacement task. A normal launch must not enable logon startup.
         if (inventory.UnrecognizedNames.Count > 0
-            || inventory.LegacyOwnership != StartupTaskOwnership.Recognized)
+            || inventory.LegacyOwnership != StartupTaskOwnership.Recognized
+            || !inventory.IsEnabled)
         {
             return false;
         }
@@ -114,12 +116,7 @@ public static class StartupTaskManager
             return StartupTaskState.Unrecognized;
         }
 
-        if (inventory.Canonical?.IsEnabled == true || inventory.Legacy?.IsEnabled == true)
-        {
-            return StartupTaskState.Enabled;
-        }
-
-        return StartupTaskState.Disabled;
+        return inventory.IsEnabled ? StartupTaskState.Enabled : StartupTaskState.Disabled;
     }
 
     public static void Uninstall(string executablePath) =>
@@ -332,6 +329,8 @@ internal sealed record StartupTaskInventory(
     StartupTaskOwnership CanonicalOwnership,
     StartupTaskOwnership LegacyOwnership)
 {
+    internal bool IsEnabled => Canonical?.IsEnabled == true || Legacy?.IsEnabled == true;
+
     internal IReadOnlyList<string> UnrecognizedNames
     {
         get

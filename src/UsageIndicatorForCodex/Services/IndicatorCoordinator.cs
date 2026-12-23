@@ -1,3 +1,4 @@
+using System.IO;
 using System.Windows.Threading;
 using UsageIndicatorForCodex.Core;
 using UsageIndicatorForCodex.Interop;
@@ -45,8 +46,26 @@ internal sealed class IndicatorCoordinator : IDisposable
 
     public void ToggleEnabled()
     {
-        _settings = _settings with { Enabled = !_settings.Enabled };
-        _settingsStore.Save(_settings);
+        if (_disposed)
+        {
+            return;
+        }
+
+        var updated = _settings with { Enabled = !_settings.Enabled };
+        try
+        {
+            _settingsStore.Save(updated);
+        }
+        catch (IOException)
+        {
+            return;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return;
+        }
+
+        _settings = updated;
         if (_settings.Enabled)
         {
             if (_activeCodexWindow != 0)
@@ -74,12 +93,14 @@ internal sealed class IndicatorCoordinator : IDisposable
 
         if (_settings.CreditExpiryEnabled == enabled)
         {
+            _settingsStore.EnsurePersisted(_settings, saved => saved.CreditExpiryEnabled == enabled);
             return;
         }
 
         var updated = _settings with { CreditExpiryEnabled = enabled };
         _settingsStore.Save(updated);
         _settings = updated;
+
         if (_settings.Enabled)
         {
             UpdatePlacement();
@@ -95,12 +116,14 @@ internal sealed class IndicatorCoordinator : IDisposable
 
         if (_settings.UsageWindow == preference)
         {
+            _settingsStore.EnsurePersisted(_settings, saved => saved.UsageWindow == preference);
             return;
         }
 
         var updated = _settings with { UsageWindow = preference };
         _settingsStore.Save(updated);
         _settings = updated;
+
         if (!_settings.Enabled)
         {
             return;
@@ -176,7 +199,9 @@ internal sealed class IndicatorCoordinator : IDisposable
 
             if (eventArgs.Change == CodexWindowChange.Attached ||
                 (eventArgs.Change is CodexWindowChange.Activated or CodexWindowChange.Restored
-                    && (_snapshot is null || DateTimeOffset.UtcNow - _lastRefresh > TimeSpan.FromMinutes(1))))
+                    && (_snapshot is null
+                        || (_lastState == IndicatorState.Loading && eventArgs.Change == CodexWindowChange.Restored)
+                        || DateTimeOffset.UtcNow - _lastRefresh > TimeSpan.FromMinutes(1))))
             {
                 await RefreshAsync(force: true);
             }
@@ -200,6 +225,7 @@ internal sealed class IndicatorCoordinator : IDisposable
         {
             var reading = await _usageProvider.ReadAsync(cancellationToken);
             if (_disposed
+                || !_settings.Enabled
                 || cancellationToken.IsCancellationRequested
                 || generation != _refreshGeneration
                 || _activeCodexWindow == 0
@@ -216,11 +242,14 @@ internal sealed class IndicatorCoordinator : IDisposable
         catch (Exception)
         {
             if (!_disposed
+                && _settings.Enabled
+                && !cancellationToken.IsCancellationRequested
                 && generation == _refreshGeneration
                 && _activeCodexWindow != 0
                 && !_activeCodexWindowIsMinimized)
             {
                 _lastRefresh = DateTimeOffset.UtcNow;
+                _reading = null;
                 _snapshot = null;
                 Render(IndicatorState.Unavailable, null, UnavailableReason.Provider);
             }

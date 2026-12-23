@@ -51,6 +51,10 @@ internal sealed class UpdateFailureException : Exception
 
 internal sealed class UpdateOrchestrator
 {
+    private const int RestartRequiredExitCode = 3010;
+    private const string RestartRequiredMessage =
+        "Windows must be restarted before Usage Indicator for Codex can be restarted.";
+
     private readonly IReleaseUpdateClient _releaseClient;
     private readonly Func<IUpdateMutexLease> _mutexFactory;
     private readonly IIndicatorController _indicator;
@@ -126,7 +130,7 @@ internal sealed class UpdateOrchestrator
 
             var target = prepared.TargetVersion.ToString(3);
             var logPath = CreateInstallerLogPath(_paths.LogRoot, prepared.TargetVersion);
-            int installerExitCode;
+            int? installerExitCode = null;
             try
             {
                 _output.WriteLine($"Installing {target}...");
@@ -146,7 +150,7 @@ internal sealed class UpdateOrchestrator
                         exception);
                 }
 
-                if (installerExitCode is not 0 and not 3010)
+                if (installerExitCode is not 0 and not RestartRequiredExitCode)
                 {
                     throw new UpdateFailureException(
                         $"The installer exited with code {installerExitCode}.",
@@ -160,15 +164,18 @@ internal sealed class UpdateOrchestrator
                 }
                 catch (Exception exception)
                 {
+                    var restartNotice = installerExitCode == RestartRequiredExitCode
+                        ? $" {RestartRequiredMessage}"
+                        : string.Empty;
                     throw new UpdateFailureException(
-                        $"Installed version validation failed. {exception.Message}",
+                        $"Installed version validation failed. {exception.Message}{restartNotice}",
                         logPath,
                         exception);
                 }
             }
             catch (UpdateFailureException)
             {
-                if (indicatorStopped)
+                if (indicatorStopped && installerExitCode != RestartRequiredExitCode)
                 {
                     await TryRestoreAfterFailureAsync();
                 }
@@ -176,13 +183,13 @@ internal sealed class UpdateOrchestrator
                 throw;
             }
 
-            if (installerExitCode == 3010)
+            if (installerExitCode == RestartRequiredExitCode)
             {
                 _output.WriteLine(
                     $"Update installed and validated: {check.CurrentVersion.ToString(3)} -> {target}. "
-                    + $"Windows must be restarted before Usage Indicator for Codex can be restarted. "
+                    + $"{RestartRequiredMessage} "
                     + $"Installer log: {logPath}");
-                return new UpdateOutcome(3010);
+                return new UpdateOutcome(RestartRequiredExitCode);
             }
 
             if (wasRunning)

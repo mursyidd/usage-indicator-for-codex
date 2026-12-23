@@ -15,6 +15,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Windows;
+using System.Windows.Threading;
 
 if (args.Contains("--fake-app-server", StringComparer.OrdinalIgnoreCase))
 {
@@ -195,7 +196,17 @@ var checks = new (string Name, Action Run)[]
     ("applies usage window commands to stopped and running instances", AppliesUsageWindowCommands),
     ("re-renders usage window preference from cached reading without provider refresh", ReRendersUsageWindowPreferenceWithoutRefresh),
     ("distinguishes provider failure from selection unavailable", DistinguishesProviderFailureFromSelectionUnavailable),
-    ("stale cache does not resurrect after provider failure", StaleCacheDoesNotResurrectAfterProviderFailure)
+    ("stale cache does not resurrect after provider failure", StaleCacheDoesNotResurrectAfterProviderFailure),
+    ("gated retry does not resurrect a failed reading after a preference change", GatedRetryDoesNotResurrectFailedReading),
+    ("restarts a refresh interrupted by minimize and ignores its obsolete result", RestartsInterruptedRefreshAfterRestore),
+    ("preserves enabled state and in-flight refresh when hotkey save fails", PreservesEnabledStateWhenHotkeySaveFails),
+    ("acknowledges default preference commands only after persistence", AcknowledgesDefaultSettingsOnlyAfterPersistence),
+    ("preserves unrelated saved settings after a transient read failure", PreservesUnrelatedSettingsOnNoOpAfterReadFailure),
+    ("preserves the effective startup state during automatic legacy migration", PreservesEffectiveStartupStateDuringMigration),
+    ("keeps reboot-required validation failures from restarting", DoesNotRestoreAfterRestartRequiredValidationFailure),
+    ("releases single-instance ownership after a faulted command server", ReleasesInstanceMutexesAfterServerFault),
+    ("reuses frozen overlay brushes across renders", ReusesFrozenOverlayBrushesWithoutChangingToneOrPattern),
+    ("cancels queued instance commands without pumping the dispatcher", CancelsQueuedInstanceCommandsWithoutPumpingDispatcher)
 };
 
 var failures = new List<string>();
@@ -3497,6 +3508,529 @@ static void StaleCacheDoesNotResurrectAfterProviderFailure()
     });
 }
 
+static void GatedRetryDoesNotResurrectFailedReading()
+{
+    RunStaCoordinatorTest(scope => WithTemporarySettingsFile(path =>
+    {
+        var store = new UserSettingsStore(path);
+        store.Save(UserSettings.Default with { UsageWindow = UsageWindowPreference.FiveHour });
+        var provider = new SequenceUsageProvider();
+        provider.EnqueueSuccess(CoordinatorReading(50, 70));
+        provider.EnqueueFailure(new InvalidOperationException("Synthetic provider failure."));
+        var retry = provider.EnqueuePending();
+        var (coordinator, overlay, tracker, handle) = CreateCoordinatorFixture(scope, provider, store);
+
+        try
+        {
+            DispatchWindowChange(tracker, handle, CodexWindowChange.Attached);
+            AssertEqual("5h 50% left", overlay.UsageLabelText);
+
+            CompleteOnDispatcher(coordinator.RefreshAsync());
+            AssertEqual("Usage unavailable", overlay.UsageLabelText);
+            AssertEqual(true, overlay.IsClickable);
+
+            var refresh = coordinator.RefreshAsync();
+            AssertEqual(false, refresh.IsCompleted);
+            AssertEqual(3, provider.ReadCount);
+            AssertEqual("Usage \u2014", overlay.UsageLabelText);
+
+            coordinator.SetUsageWindowPreference(UsageWindowPreference.Weekly);
+            AssertEqual(UsageWindowPreference.Weekly, store.Inspect().UsageWindow);
+            AssertEqual(3, provider.ReadCount);
+            AssertEqual("Usage \u2014", overlay.UsageLabelText);
+            AssertEqual(true, coordinator.Snapshot is null);
+
+            retry.SetResult(CoordinatorReading(60, 75));
+            CompleteOnDispatcher(refresh);
+            AssertEqual("Weekly 75% left", overlay.UsageLabelText);
+            AssertEqual(75, coordinator.Snapshot!.RemainingPercent);
+        }
+        finally
+        {
+            retry.TrySetCanceled();
+        }
+    }));
+}
+
+static void RestartsInterruptedRefreshAfterRestore()
+{
+    RunStaCoordinatorTest(scope => WithTemporarySettingsFile(path =>
+    {
+        var provider = new SequenceUsageProvider();
+        provider.EnqueueSuccess(CoordinatorReading(50, 80));
+        CancellationToken interruptedToken = default;
+        var interrupted = provider.EnqueuePending(token => interruptedToken = token);
+        var restoredStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var restored = provider.EnqueuePending(_ => restoredStarted.SetResult());
+        var (coordinator, overlay, tracker, handle) = CreateCoordinatorFixture(
+            scope, provider, new UserSettingsStore(path));
+
+        try
+        {
+            DispatchWindowChange(tracker, handle, CodexWindowChange.Attached);
+            AssertEqual("5h 50% left", overlay.UsageLabelText);
+
+            var refresh = coordinator.RefreshAsync();
+            AssertEqual(false, refresh.IsCompleted);
+            AssertEqual(2, provider.ReadCount);
+            AssertEqual("Usage \u2014", overlay.UsageLabelText);
+
+            DispatchWindowChange(tracker, handle, CodexWindowChange.Minimized);
+            AssertEqual(true, interruptedToken.IsCancellationRequested);
+            AssertEqual(false, overlay.IsVisible);
+
+            DispatchWindowChange(tracker, handle, CodexWindowChange.Restored);
+            AssertEqual(true, overlay.IsVisible);
+            AssertEqual("Usage \u2014", overlay.UsageLabelText);
+
+            // Deliberately return an obsolete success despite cancellation.
+            interrupted.SetResult(CoordinatorReading(30, 90));
+            CompleteOnDispatcher(restoredStarted.Task);
+            AssertEqual(3, provider.ReadCount);
+            AssertEqual("Usage \u2014", overlay.UsageLabelText);
+            AssertEqual(false, coordinator.Snapshot?.RemainingPercent == 30);
+
+            restored.SetResult(CoordinatorReading(82, 90));
+            CompleteOnDispatcher(refresh);
+            AssertEqual("5h 82% left", overlay.UsageLabelText);
+            AssertEqual(82, coordinator.Snapshot!.RemainingPercent);
+        }
+        finally
+        {
+            interrupted.TrySetCanceled();
+            restored.TrySetCanceled();
+        }
+    }));
+}
+
+static void PreservesEnabledStateWhenHotkeySaveFails()
+{
+    RunStaCoordinatorTest(scope => WithTemporarySettingsFile(path =>
+    {
+        var store = new UserSettingsStore(path);
+        store.Save(UserSettings.Default);
+        var provider = new SequenceUsageProvider();
+        provider.EnqueueSuccess(CoordinatorReading(50, 80));
+        CancellationToken activeToken = default;
+        var pending = provider.EnqueuePending(token => activeToken = token);
+        var (coordinator, overlay, tracker, handle) = CreateCoordinatorFixture(scope, provider, store);
+
+        try
+        {
+            DispatchWindowChange(tracker, handle, CodexWindowChange.Attached);
+            AssertEqual(true, overlay.IsVisible);
+            var refresh = coordinator.RefreshAsync();
+            AssertEqual(2, provider.ReadCount);
+            AssertEqual(false, refresh.IsCompleted);
+
+            // Omit delete sharing so the settings file can be read but cannot be replaced.
+            using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                coordinator.ToggleEnabled();
+                AssertEqual(true, store.Inspect().Enabled);
+                AssertEqual(true, overlay.IsVisible);
+                AssertEqual(false, activeToken.IsCancellationRequested);
+                AssertEqual("Usage \u2014", overlay.UsageLabelText);
+            }
+
+            pending.SetResult(CoordinatorReading(63, 80));
+            CompleteOnDispatcher(refresh);
+            AssertEqual("5h 63% left", overlay.UsageLabelText);
+            AssertEqual(63, coordinator.Snapshot!.RemainingPercent);
+
+            coordinator.ToggleEnabled();
+            AssertEqual(false, store.Inspect().Enabled);
+            AssertEqual(false, overlay.IsVisible);
+            AssertEqual(true, coordinator.Snapshot is null);
+        }
+        finally
+        {
+            pending.TrySetCanceled();
+        }
+    }));
+}
+
+static void AcknowledgesDefaultSettingsOnlyAfterPersistence()
+{
+    RunStaWpfTest(scope =>
+    {
+        foreach (var command in new[] { InstanceCommand.SetUsageWindowAuto, InstanceCommand.DisableCreditExpiry })
+        {
+            WithTemporarySettingsFile(path =>
+            {
+                var provider = new SequenceUsageProvider();
+                var store = new UserSettingsStore(path);
+                var (coordinator, overlay, _, _) = CreateCoordinatorFixture(scope, provider, store);
+
+                AssertEqual(false, File.Exists(path));
+                Directory.CreateDirectory(path);
+                AssertEqual(false, App.ApplyInstanceCommand(coordinator, command));
+                AssertEqual(false, File.Exists(path));
+                Directory.Delete(path);
+
+                AssertEqual(true, App.ApplyInstanceCommand(coordinator, command));
+                AssertEqual(true, File.Exists(path));
+                AssertEqual(UserSettings.Default, store.Inspect());
+                AssertEqual(0, provider.ReadCount);
+                AssertEqual(false, overlay.IsVisible);
+            });
+        }
+    });
+}
+
+static void PreservesUnrelatedSettingsOnNoOpAfterReadFailure()
+{
+    RunStaWpfTest(scope =>
+    {
+        foreach (var command in new[] { InstanceCommand.SetUsageWindowAuto, InstanceCommand.DisableCreditExpiry })
+        {
+            WithTemporarySettingsFile(path =>
+            {
+                var store = new UserSettingsStore(path);
+                var saved = UserSettings.Default with
+                {
+                    Enabled = false,
+                    HorizontalOffset = 123,
+                    VerticalOffset = 23
+                };
+                store.Save(saved);
+                IndicatorCoordinator coordinator;
+                var provider = new SequenceUsageProvider();
+                using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None))
+                {
+                    // A temporary lock makes the coordinator use in-memory defaults.
+                    (coordinator, _, _, _) = CreateCoordinatorFixture(scope, provider, store);
+                }
+
+                AssertEqual(true, App.ApplyInstanceCommand(coordinator, command));
+                AssertEqual(saved, store.Inspect());
+
+                var differing = command == InstanceCommand.SetUsageWindowAuto
+                    ? saved with { UsageWindow = UsageWindowPreference.Weekly }
+                    : saved with { CreditExpiryEnabled = true };
+                store.Save(differing);
+                AssertEqual(false, App.ApplyInstanceCommand(coordinator, command));
+                AssertEqual(differing, store.Inspect());
+                AssertEqual(0, provider.ReadCount);
+            });
+        }
+    });
+}
+
+static void PreservesEffectiveStartupStateDuringMigration()
+{
+    const string executablePath = @"C:\Apps\UsageIndicatorForCodex.Gui.exe";
+    foreach (var canonicalEnabled in new bool?[] { null, false, true })
+    {
+        foreach (var legacyEnabled in new[] { false, true })
+        {
+            var scheduler = new RecordingStartupTaskScheduler();
+            var legacy = new StartupTaskInfo(
+                @"C:\Legacy\CodexUsageIndicator.exe",
+                "--background",
+                "Shows the Codex usage indicator companion.",
+                legacyEnabled);
+            scheduler.Tasks[StartupTaskManager.LegacyTaskName] = legacy;
+
+            if (canonicalEnabled is bool enabled)
+            {
+                scheduler.Tasks[StartupTaskManager.TaskName] = new StartupTaskInfo(
+                    executablePath,
+                    "--background",
+                    "Shows the Usage Indicator for Codex companion.",
+                    enabled);
+            }
+
+            var expectedEnabled = canonicalEnabled == true || legacyEnabled;
+            var expectedState = expectedEnabled ? StartupTaskState.Enabled : StartupTaskState.Disabled;
+            AssertEqual(expectedState, StartupTaskManager.Inspect(executablePath, scheduler));
+            scheduler.Operations.Clear();
+
+            AssertEqual(expectedEnabled, StartupTaskManager.MigrateLegacyTask(executablePath, scheduler));
+            if (!expectedEnabled)
+            {
+                AssertEqual(2, scheduler.Operations.Count);
+                AssertEqual(legacy, scheduler.Tasks[StartupTaskManager.LegacyTaskName]);
+                AssertEqual(canonicalEnabled.HasValue, scheduler.Tasks.ContainsKey(StartupTaskManager.TaskName));
+                if (canonicalEnabled.HasValue)
+                {
+                    AssertEqual(false, scheduler.Tasks[StartupTaskManager.TaskName].IsEnabled);
+                }
+
+                AssertEqual(StartupTaskState.Disabled, StartupTaskManager.Inspect(executablePath, scheduler));
+
+                // Explicit enable still creates or enables the canonical task.
+                StartupTaskManager.Install(executablePath, scheduler);
+            }
+
+            AssertEqual(true, scheduler.Tasks[StartupTaskManager.TaskName].IsEnabled);
+            AssertEqual(false, scheduler.Tasks.ContainsKey(StartupTaskManager.LegacyTaskName));
+            AssertEqual(StartupTaskState.Enabled, StartupTaskManager.Inspect(executablePath, scheduler));
+        }
+    }
+}
+
+static void DoesNotRestoreAfterRestartRequiredValidationFailure()
+{
+    foreach (var wasRunning in new[] { true, false })
+    {
+        var validationFailure = new InvalidDataException("Installed host is old.");
+        var scenario = new RecordingUpdateScenario
+        {
+            WasRunning = wasRunning,
+            InstallerExitCode = 3010,
+            ValidationFailure = validationFailure
+        };
+
+        var exception = AssertThrowsAndReturn<UpdateFailureException>(() =>
+            scenario.CreateOrchestrator()
+                .UpdateAsync(CancellationToken.None)
+                .GetAwaiter()
+                .GetResult());
+
+        AssertEqual(true, ReferenceEquals(validationFailure, exception.InnerException));
+        AssertEqual(true, scenario.InstallerLogPath is not null);
+        AssertEqual(true, string.Equals(scenario.InstallerLogPath, exception.InstallerLogPath, StringComparison.Ordinal));
+        AssertEqual(
+            true,
+            exception.Message.Contains(
+                "Installed version validation failed. Installed host is old.",
+                StringComparison.Ordinal));
+        AssertEqual(
+            true,
+            exception.Message.Contains("Windows must be restarted", StringComparison.Ordinal));
+        AssertEqual(
+            true,
+            exception.Message.Contains($"Installer log: {scenario.InstallerLogPath}", StringComparison.Ordinal));
+        AssertEqual(
+            wasRunning
+                ? "lock,check,download,verified,inspect,stop,install,validate,cleanup,release"
+                : "lock,check,download,verified,inspect,install,validate,cleanup,release",
+            string.Join(
+                ',',
+                scenario.Operations.Where(operation =>
+                    !operation.StartsWith("out:", StringComparison.Ordinal))));
+        AssertEqual(
+            false,
+            scenario.Operations.Any(operation =>
+                operation.StartsWith("out:Restoring", StringComparison.Ordinal)
+                || operation.StartsWith("out:Restarting", StringComparison.Ordinal)
+                || operation.StartsWith("out:Updated successfully:", StringComparison.Ordinal)
+                || operation.StartsWith("out:Update installed and validated:", StringComparison.Ordinal)));
+    }
+}
+
+static void ReleasesInstanceMutexesAfterServerFault()
+{
+    RunStaWpfTest(_ =>
+    {
+        var testIdentity = Guid.NewGuid().ToString("N");
+        using var primary = new SingleInstanceService(testIdentity);
+        AssertEqual(true, primary.IsPrimary);
+        var serverTask = typeof(SingleInstanceService).GetField("_serverTask", BindingFlags.Instance | BindingFlags.NonPublic)
+            ?? throw new InvalidOperationException("Could not find the command server task.");
+        var fault = new InvalidOperationException("Simulated command server fault.");
+        serverTask.SetValue(primary, Task.FromException(fault));
+
+        try
+        {
+            primary.Dispose();
+            throw new InvalidOperationException("Disposal masked the command server fault.");
+        }
+        catch (InvalidOperationException ex) when (ReferenceEquals(ex, fault))
+        {
+        }
+
+        // A same-thread probe would reacquire an owned mutex, so use a different thread.
+        var canAcquire = Task.Run(() =>
+        {
+            using var next = new SingleInstanceService(testIdentity);
+            return next.IsPrimary;
+        }).WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+
+        AssertEqual(true, canAcquire);
+    });
+}
+
+static void CancelsQueuedInstanceCommandsWithoutPumpingDispatcher()
+{
+    RunStaWpfTest(_ =>
+    {
+        // Do not run App startup, open a pipe, or install the response-sent callback.
+        var app = new App();
+        try
+        {
+            var handler = typeof(App).GetMethod("HandleInstanceCommandAsync", BindingFlags.Instance | BindingFlags.NonPublic)
+                ?? throw new InvalidOperationException("Could not find the instance command handler.");
+            using var cancellation = new CancellationTokenSource();
+            using var processing = app.Dispatcher.DisableProcessing();
+            DispatcherOperation? queued = null;
+            DispatcherHookEventHandler capture = (sender, args) =>
+            {
+                if (args.Operation.Priority == DispatcherPriority.Normal)
+                {
+                    queued ??= args.Operation;
+                }
+            };
+            app.Dispatcher.Hooks.OperationPosted += capture;
+            try
+            {
+                // The real pipe loop invokes the handler on a worker with no dispatcher context.
+                var pending = Task.Factory.StartNew(
+                    () => (Task<bool>)handler.Invoke(app, [InstanceCommand.Exit, cancellation.Token])!,
+                    CancellationToken.None,
+                    TaskCreationOptions.DenyChildAttach,
+                    TaskScheduler.Default).WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+
+                var operation = queued ?? throw new InvalidOperationException("No dispatcher operation was queued.");
+                AssertEqual(DispatcherOperationStatus.Pending, operation.Status);
+                AssertEqual(false, pending.IsCompleted);
+                cancellation.Cancel();
+
+                try
+                {
+                    pending.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+                    throw new InvalidOperationException("The canceled instance command completed instead of aborting.");
+                }
+                catch (OperationCanceledException)
+                {
+                    AssertEqual(true, pending.IsCanceled);
+                    AssertEqual(DispatcherOperationStatus.Aborted, operation.Status);
+                }
+                catch (TimeoutException ex)
+                {
+                    throw new InvalidOperationException("A canceled instance command still waits for the dispatcher.", ex);
+                }
+            }
+            finally
+            {
+                app.Dispatcher.Hooks.OperationPosted -= capture;
+            }
+        }
+        finally
+        {
+            app.Shutdown();
+        }
+    });
+}
+
+static void ReusesFrozenOverlayBrushesWithoutChangingToneOrPattern()
+{
+    RunStaWpfTest(scope =>
+    {
+        var overlay = scope.TrackWindow(new UsageOverlayWindow());
+        var fill = (System.Windows.Controls.Border)typeof(UsageOverlayWindow)
+            .GetField("_barFill", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(overlay)!;
+        var track = (System.Windows.Controls.Border)typeof(UsageOverlayWindow)
+            .GetField("_barTrack", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(overlay)!;
+        var reset = DateTimeOffset.UtcNow.AddHours(3);
+        System.Windows.Media.Brush? availableTrack = null;
+        foreach (var percent in new[] { 80, 45, 10 })
+        {
+            var snapshot = new UsageSnapshot("synthetic", percent, reset);
+            var first = overlay.Render(IndicatorState.Available, snapshot, false, 900);
+            var tone = fill.Background;
+            availableTrack ??= track.Background;
+            AssertEqual(true, tone.IsFrozen);
+            AssertEqual(true, availableTrack.IsFrozen);
+            AssertEqual(true, ReferenceEquals(availableTrack, track.Background));
+            AssertEqual(first, overlay.Render(IndicatorState.Available, snapshot, false, 900));
+            AssertEqual(true, ReferenceEquals(tone, fill.Background));
+            AssertEqual(true, ReferenceEquals(availableTrack, track.Background));
+        }
+
+        overlay.Render(IndicatorState.Loading, null, false, 900);
+        var dotted = track.Background;
+        AssertEqual(true, dotted.IsFrozen);
+        overlay.Render(IndicatorState.Unavailable, null, false, 900);
+        var dashed = track.Background;
+        AssertEqual(true, dashed.IsFrozen);
+        AssertEqual(false, ReferenceEquals(dotted, dashed));
+        overlay.Render(IndicatorState.Loading, null, false, 900);
+        AssertEqual(true, ReferenceEquals(dotted, track.Background));
+        overlay.Render(IndicatorState.Unavailable, null, false, 900);
+        AssertEqual(true, ReferenceEquals(dashed, track.Background));
+        AssertEqual(true, overlay.IsClickable);
+    });
+}
+
+static UsageReading CoordinatorReading(int fiveHourRemaining, int weeklyRemaining)
+{
+    var now = DateTimeOffset.UtcNow;
+    return new UsageReading(
+        "synthetic-account",
+        [
+            new RateLimitWindow(100 - fiveHourRemaining, now.AddHours(2), 300),
+            new RateLimitWindow(100 - weeklyRemaining, now.AddDays(2), 10080)
+        ]);
+}
+
+static (IndicatorCoordinator Coordinator, UsageOverlayWindow Overlay, CodexWindowTracker Tracker, nint Handle)
+    CreateCoordinatorFixture(StaWpfTestScope scope, IUsageProvider provider, UserSettingsStore store)
+{
+    var overlay = scope.TrackWindow(new UsageOverlayWindow { Opacity = 0, Left = -30000, Top = -30000 });
+    var dummyWindow = scope.TrackWindow(new UsageOverlayWindow { Opacity = 0, Left = -30000, Top = -30000 });
+    var handle = new System.Windows.Interop.WindowInteropHelper(dummyWindow).EnsureHandle();
+    AssertEqual(true, NativeMethods.SetWindowPos(
+        handle, IntPtr.Zero, -30000, -30000, 1200, 800, NativeMethods.SwpNoActivate | NativeMethods.SwpNoOwnerZOrder));
+
+    var tracker = new CodexWindowTracker();
+    var coordinator = scope.TrackResource(new IndicatorCoordinator(tracker, provider, overlay, store));
+    return (coordinator, overlay, tracker, handle);
+}
+
+static void DispatchWindowChange(CodexWindowTracker tracker, nint handle, CodexWindowChange change)
+{
+    // Raise the normal tracker event without registering global native hooks.
+    typeof(CodexWindowTracker)
+        .GetMethod("Publish", BindingFlags.Instance | BindingFlags.NonPublic)!
+        .Invoke(tracker, [change, handle]);
+
+    CompleteOnDispatcher(Dispatcher.CurrentDispatcher.InvokeAsync(static () => { }, DispatcherPriority.Background).Task);
+}
+
+static void RunStaCoordinatorTest(Action<StaWpfTestScope> test)
+{
+    RunStaWpfTest(scope =>
+    {
+        var previous = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
+        try
+        {
+            test(scope);
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previous);
+        }
+    });
+}
+
+static void CompleteOnDispatcher(Task task)
+{
+    if (!task.IsCompleted)
+    {
+        var dispatcher = Dispatcher.CurrentDispatcher;
+        var frame = new DispatcherFrame();
+        var bounded = task.WaitAsync(TimeSpan.FromSeconds(5));
+        _ = bounded.ContinueWith(
+            _ =>
+            {
+                dispatcher.BeginInvoke(DispatcherPriority.Send, new Action(() => frame.Continue = false));
+            },
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+        Dispatcher.PushFrame(frame);
+        bounded.GetAwaiter().GetResult();
+        return;
+    }
+
+    task.GetAwaiter().GetResult();
+}
+
+
+
 sealed class StaWpfTestScope
 {
     private readonly List<IDisposable> _resources = [];
@@ -3619,21 +4153,32 @@ internal sealed class RecordingHttpMessageHandler(
 
 internal sealed class SequenceUsageProvider : IUsageProvider
 {
-    private readonly Queue<Func<Task<UsageReading>>> _responses = new();
+    private readonly Queue<Func<CancellationToken, Task<UsageReading>>> _responses = new();
     internal int ReadCount { get; private set; }
 
     internal void EnqueueSuccess(UsageReading reading) =>
-        _responses.Enqueue(() => Task.FromResult(reading));
+        _responses.Enqueue(_ => Task.FromResult(reading));
 
     internal void EnqueueFailure(Exception exception) =>
-        _responses.Enqueue(() => Task.FromException<UsageReading>(exception));
+        _responses.Enqueue(_ => Task.FromException<UsageReading>(exception));
+
+    internal TaskCompletionSource<UsageReading> EnqueuePending(Action<CancellationToken>? onStart = null)
+    {
+        var response = new TaskCompletionSource<UsageReading>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _responses.Enqueue(token =>
+        {
+            onStart?.Invoke(token);
+            return response.Task;
+        });
+        return response;
+    }
 
     public Task<UsageReading> ReadAsync(CancellationToken cancellationToken)
     {
         ReadCount++;
         if (_responses.Count > 0)
         {
-            return _responses.Dequeue()();
+            return _responses.Dequeue()(cancellationToken);
         }
 
         throw new InvalidOperationException("No response configured.");

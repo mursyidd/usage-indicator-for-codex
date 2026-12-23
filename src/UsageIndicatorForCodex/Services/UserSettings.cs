@@ -86,6 +86,38 @@ public sealed class UserSettingsStore
         return UserSettings.Default;
     }
 
+    // An idempotent command must verify durability without replacing unrelated settings.
+    internal void EnsurePersisted(UserSettings settings, Func<UserSettings, bool> matches)
+    {
+        var canonical = LoadStrictIfPresent(_path);
+        if (canonical is not null)
+        {
+            if (!matches(canonical))
+            {
+                throw new InvalidOperationException("Persisted settings differ from the active preference.");
+            }
+
+            return;
+        }
+
+        var legacy = _legacyPath is null ? null : LoadStrictIfPresent(_legacyPath);
+        if (legacy is not null && legacy != settings)
+        {
+            throw new InvalidOperationException("Legacy settings differ from the active settings.");
+        }
+
+        var temporaryPath = WriteTemporaryFile(_path, settings);
+        try
+        {
+            // Never replace a canonical file created by another writer after inspection.
+            File.Move(temporaryPath, _path, overwrite: false);
+        }
+        finally
+        {
+            DeleteTemporaryFile(temporaryPath);
+        }
+    }
+
     public void Save(UserSettings settings)
     {
         ArgumentNullException.ThrowIfNull(settings);
